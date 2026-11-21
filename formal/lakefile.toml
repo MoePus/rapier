@@ -1,0 +1,5 @@
+name = "rapier-verify"
+defaultTargets = ["RapierVerify"]
+
+[[lean_lib]]
+name = "RapierVerify"

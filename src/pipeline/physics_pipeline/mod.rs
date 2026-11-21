@@ -1,3 +1,4 @@
+// Formal source pin: formal/tla/DeferredBvhSchedule.tla sha256:3f27b96ad4747abfaf860276e0474a9ab0c959d246251e9a2ce4f773bfd71285
 //! Physics pipeline structures.
 
 use crate::alloc_prelude::*;
@@ -72,16 +73,8 @@ pub struct PhysicsPipeline {
     /// staged workers. On a non-parallel (or wasm) build it runs with one worker
     /// inline on the calling thread.
     staged_solver: crate::dynamics::StagedIslandSolver,
-    /// Handle on the BVH optimization pass running concurrently with the narrow
-    /// phase and solver (the `Mutex` only exists to keep the pipeline `Sync`; it is
-    /// never contended).
-    #[cfg(feature = "parallel")]
-    deferred_bvh:
-        std::sync::Mutex<Option<std::sync::mpsc::Receiver<crate::geometry::DeferredBvhOptimize>>>,
-    /// Deferred BVH optimization that had no spare worker to run on (single-threaded
-    /// pool, or `parallel` off): run inline by `join_deferred_bvh_optimize`, i.e. at
-    /// the same point of the step where the concurrent one is joined.
-    deferred_bvh_inline: Option<crate::geometry::DeferredBvhOptimize>,
+    /// Tree and refit workspace retained until the next tree access.
+    deferred_bvh: Option<crate::geometry::DeferredBvhOptimize>,
     /// Pool running the parallel parts of the step (see [`Self::configure_thread_pool`]).
     /// `None` uses whichever pool the calling thread is in.
     #[cfg(all(feature = "parallel", not(feature = "unsync-callbacks")))]
@@ -112,9 +105,7 @@ impl PhysicsPipeline {
             active_body_handles: vec![],
             sleep_observations: Vec::new(),
             staged_solver: crate::dynamics::StagedIslandSolver::new(),
-            #[cfg(feature = "parallel")]
-            deferred_bvh: std::sync::Mutex::new(None),
-            deferred_bvh_inline: None,
+            deferred_bvh: None,
             #[cfg(all(feature = "parallel", not(feature = "unsync-callbacks")))]
             thread_pool: None,
             joint_constraint_indices: vec![],
@@ -129,19 +120,8 @@ impl PhysicsPipeline {
     /// Completes the BVH optimization pass deferred by the last broad-phase update (if
     /// any) and puts the optimized tree back into the broad-phase. Must be called before
     /// anything uses the broad-phase tree again.
-    ///
-    /// Waits for the concurrent pass when one was spawned; otherwise runs it here. Both
-    /// paths leave the same tree behind, so the build and the pool size don't change what
-    /// the rest of the step sees.
     fn join_deferred_bvh_optimize(&mut self, broad_phase: &mut BroadPhaseBvh) {
-        #[cfg(feature = "parallel")]
-        if let Some(rx) = self.deferred_bvh.get_mut().unwrap().take() {
-            let task = rx.recv().expect("the deferred BVH optimization task died");
-            broad_phase.finish_deferred_optimize(task);
-            return;
-        }
-
-        if let Some(mut task) = self.deferred_bvh_inline.take() {
+        if let Some(mut task) = self.deferred_bvh.take() {
             task.run();
             broad_phase.finish_deferred_optimize(task);
         }

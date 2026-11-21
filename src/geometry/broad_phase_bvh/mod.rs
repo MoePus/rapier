@@ -1,3 +1,5 @@
+// Formal source pin: formal/tla/DeferredBvhSchedule.tla sha256:3f27b96ad4747abfaf860276e0474a9ab0c959d246251e9a2ce4f773bfd71285
+// Formal source pin: formal/RapierVerify/DeferredBvhSchedule.lean sha256:d7fd93458bdf31de8d67da3ed3a0d6c0417e819921d6545880d396820423cdc7
 use crate::alloc_prelude::*;
 use crate::data::Coarena;
 use crate::dynamics::IntegrationParameters;
@@ -95,9 +97,7 @@ pub struct BroadPhaseBvh {
     /// at the cost of slightly fatter AABBs (more candidate pairs for the narrow-phase).
     #[cfg_attr(feature = "serde-serialize", serde(default))]
     pub adaptive_change_detection_margin: bool,
-    /// True when the last `update` deferred its (quality-only) BVH optimization pass
-    /// so the physics pipeline can run it concurrently with the narrow phase and
-    /// solver; consumed by [`Self::take_deferred_optimize`].
+    /// Whether the pipeline can check out the tree for optimization before its next use.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     deferred_optimize_pending: bool,
 }
@@ -120,28 +120,16 @@ pub enum BvhOptimizationStrategy {
 }
 
 /// Runs the deferred (quality-only) optimization pass on `tree`.
-///
-/// The parallel and sequential refits produce the same nodes (parry pins that in
-/// `refit_parallel_matches_sequential`), so which one runs is a pure execution choice.
 pub(crate) fn run_bvh_optimize(tree: &mut Bvh, workspace: &mut BvhWorkspace) {
     tree.optimize_incremental(workspace);
     // Flag-preserving refit: the change-detection flags were already resolved by
     // the partial refit that ran before this step's pair traversal, and the next
     // step's traversal must see them untouched.
-    #[cfg(feature = "parallel")]
-    tree.refit_without_resolve_parallel(workspace);
-    #[cfg(not(feature = "parallel"))]
     tree.refit_without_resolve(workspace);
 }
 
-/// A pending (quality-only) BVH optimization pass, extracted from the broad-phase so
-/// it can run on another thread while the rest of the step doesn't touch the tree.
-///
-/// Deferred in every build, so every consumer sees the same tree at the same point of
-/// the step: with a spare worker the pass runs concurrently, otherwise it runs inline
-/// at the join point (see `PhysicsPipeline::join_deferred_bvh_optimize`). Running it
-/// eagerly instead would optimize the tree *before* this step's pair traversal rather
-/// than after — a different tree, hence different pairs.
+/// Owns the tree after the current traversal. Its next consumer runs the
+/// flag-preserving refit inline and returns the tree to the broad phase.
 pub(crate) struct DeferredBvhOptimize {
     tree: Bvh,
     workspace: BvhWorkspace,

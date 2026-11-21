@@ -195,3 +195,177 @@ fn dedicated_pool_is_usable_when_the_caller_enters_it() {
     assert_eq!(workers, 3, "the step ran against the global pool, not ours");
     assert!(hook_calls > 0, "filter_contact_pair was never called");
 }
+
+#[test]
+fn callbacks_observe_scene_geometry_edits_in_pair_order() {
+    use rapier3d::parry::query::details::NormalConstraints;
+    use rapier3d::parry::query::{
+        ClosestPoints, Contact, ContactManifoldsWorkspace, DefaultQueryDispatcher,
+        NonlinearRigidMotion, PersistentQueryDispatcher, QueryDispatcher, ShapeCastHit,
+        ShapeCastOptions, ShapeDistance, ShapeIntersection, Unsupported,
+    };
+    use rapier3d::parry::shape::{Ball, Shape};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+    };
+
+    // The colliders bound the largest balls. The dispatcher queries their current radius.
+    struct Balls {
+        radius: Arc<AtomicU32>,
+        queries: Arc<AtomicUsize>,
+    }
+    impl QueryDispatcher for Balls {
+        fn intersection_test(
+            &self,
+            pos12: &Pose,
+            g1: &dyn Shape,
+            g2: &dyn Shape,
+        ) -> Result<ShapeIntersection, Unsupported> {
+            DefaultQueryDispatcher.intersection_test(pos12, g1, g2)
+        }
+        fn distance(
+            &self,
+            pos12: &Pose,
+            g1: &dyn Shape,
+            g2: &dyn Shape,
+        ) -> Result<ShapeDistance, Unsupported> {
+            DefaultQueryDispatcher.distance(pos12, g1, g2)
+        }
+        fn contact(
+            &self,
+            pos12: &Pose,
+            g1: &dyn Shape,
+            g2: &dyn Shape,
+            prediction: Real,
+        ) -> Result<Option<Contact>, Unsupported> {
+            DefaultQueryDispatcher.contact(pos12, g1, g2, prediction)
+        }
+        fn closest_points(
+            &self,
+            pos12: &Pose,
+            g1: &dyn Shape,
+            g2: &dyn Shape,
+            max_dist: Real,
+        ) -> Result<ClosestPoints, Unsupported> {
+            DefaultQueryDispatcher.closest_points(pos12, g1, g2, max_dist)
+        }
+        fn cast_shapes(
+            &self,
+            pos12: &Pose,
+            local_vel12: Vector,
+            g1: &dyn Shape,
+            g2: &dyn Shape,
+            options: ShapeCastOptions,
+        ) -> Result<Option<ShapeCastHit>, Unsupported> {
+            DefaultQueryDispatcher.cast_shapes(pos12, local_vel12, g1, g2, options)
+        }
+        fn cast_shapes_nonlinear(
+            &self,
+            motion1: &NonlinearRigidMotion,
+            g1: &dyn Shape,
+            motion2: &NonlinearRigidMotion,
+            g2: &dyn Shape,
+            start_time: Real,
+            end_time: Real,
+            stop_at_penetration: bool,
+        ) -> Result<Option<ShapeCastHit>, Unsupported> {
+            DefaultQueryDispatcher.cast_shapes_nonlinear(
+                motion1,
+                g1,
+                motion2,
+                g2,
+                start_time,
+                end_time,
+                stop_at_penetration,
+            )
+        }
+    }
+
+    impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for Balls {
+        fn contact_manifolds(
+            &self,
+            pos12: &Pose,
+            _: &dyn Shape,
+            _: &dyn Shape,
+            prediction: Real,
+            manifolds: &mut Vec<ContactManifold>,
+            workspace: &mut Option<ContactManifoldsWorkspace>,
+        ) -> Result<(), Unsupported> {
+            self.queries.fetch_add(1, Relaxed);
+            let ball = Ball::new(Real::from_bits(self.radius.load(Relaxed)));
+            DefaultQueryDispatcher
+                .contact_manifolds(pos12, &ball, &ball, prediction, manifolds, workspace)
+        }
+
+        fn contact_manifold_convex_convex(
+            &self,
+            pos12: &Pose,
+            a: &dyn Shape,
+            b: &dyn Shape,
+            n1: Option<&dyn NormalConstraints>,
+            n2: Option<&dyn NormalConstraints>,
+            prediction: Real,
+            manifold: &mut ContactManifold,
+        ) -> Result<(), Unsupported> {
+            DefaultQueryDispatcher
+                .contact_manifold_convex_convex(pos12, a, b, n1, n2, prediction, manifold)
+        }
+    }
+
+    struct Resize {
+        radius: Arc<AtomicU32>,
+        edit: bool,
+        calls: Cell<usize>,
+    }
+    impl PhysicsHooks for Resize {
+        fn scene_geometry_revision(&self) -> u64 {
+            self.radius.load(Relaxed).into()
+        }
+
+        fn modify_solver_contacts(&self, ctx: &mut ContactModificationContext) {
+            let calls = self.calls.get();
+            let expected = if self.edit && calls > 0 { -0.25 } else { -0.5 };
+            assert_eq!(ctx.rigid().unwrap().solver_contacts[0].dist, expected);
+            if self.edit && calls == 0 {
+                self.radius.store(0.875_f32.to_bits(), Relaxed);
+            }
+            self.calls.set(calls + 1);
+        }
+    }
+
+    for edit in [false, true] {
+        let radius = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let hooks = Resize {
+            radius: radius.clone(),
+            edit,
+            calls: Cell::new(0),
+        };
+        let mut world = PhysicsWorld::new();
+        world.narrow_phase = NarrowPhase::with_query_dispatcher(Balls {
+            radius,
+            queries: queries.clone(),
+        });
+        let pairs = 72;
+        for i in 0..pairs {
+            let origin = Vector::X * (i * 8) as Real;
+            world.insert(
+                RigidBodyBuilder::fixed().translation(origin),
+                ColliderBuilder::ball(1.0),
+            );
+            world.insert(
+                RigidBodyBuilder::dynamic().translation(origin + Vector::X * 1.5),
+                ColliderBuilder::ball(1.0).active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS),
+            );
+        }
+        world.step_with_events(&hooks, &());
+        assert_eq!(hooks.calls.get(), pairs);
+        let repeats = if edit && cfg!(feature = "parallel") {
+            pairs - 1
+        } else {
+            0
+        };
+        assert_eq!(queries.load(Relaxed), pairs + repeats);
+    }
+}

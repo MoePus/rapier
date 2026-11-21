@@ -1,3 +1,6 @@
+// Formal source pin: formal/tla/DeferredBvhSchedule.cfg sha256:92f0f54cf35a9512421827c063f0cb9ab86a08bdc2639d9741621aa76357010d
+// Formal source pin: formal/RapierVerify/DeferredBvhSchedule.lean sha256:d7fd93458bdf31de8d67da3ed3a0d6c0417e819921d6545880d396820423cdc7
+// Formal source pin: formal/tla/DeferredBvhSchedule.tla sha256:3f27b96ad4747abfaf860276e0474a9ab0c959d246251e9a2ce4f773bfd71285
 //! Per-substep pipeline stages: broad/narrow-phase collision detection and the
 //! island build + staged velocity constraint solve.
 
@@ -18,29 +21,6 @@ use super::PhysicsPipeline;
 /// sleep observations.
 #[cfg(feature = "parallel")]
 type BodyUpdateChunkResult = (bool, Option<(Real, u32)>, Vec<(u32, bool)>);
-
-/// The narrow-phase's per-body solver-color-mask slice, type-erased (the pointer is held as a
-/// `usize`) so it stays holdable across the exclusive narrow-phase borrow of the solver scope.
-#[derive(Copy, Clone)]
-struct ErasedColorMasks {
-    ptr: usize,
-    len: usize,
-}
-
-impl ErasedColorMasks {
-    fn erase(masks: &[u128]) -> Self {
-        Self {
-            ptr: masks.as_ptr() as usize,
-            len: masks.len(),
-        }
-    }
-
-    /// # Safety
-    /// The erased slice must still be live, and unmutated since [`Self::erase`].
-    unsafe fn as_slice<'a>(self) -> &'a [u128] {
-        unsafe { core::slice::from_raw_parts(self.ptr as *const u128, self.len) }
-    }
-}
 
 impl PhysicsPipeline {
     pub(super) fn detect_collisions(
@@ -77,34 +57,7 @@ impl PhysicsPipeline {
             &mut self.broad_phase_events,
         );
 
-        // Run the update's deferred (quality-only) tree optimization on another thread
-        // while the narrow phase and solver don't need the tree;
-        // joined by `join_deferred_bvh_optimize` before next use.
-        if let Some(task) = broad_phase.take_deferred_optimize() {
-            // Deferring is unconditional — the tree this step's pair traversal already
-            // walked must stay un-optimized until the join, in every build — but the
-            // *execution* needs a spare worker. `step` itself runs inside the pool (see
-            // `PhysicsPipeline::step`), so on a single-worker pool a detached task would
-            // queue behind the `recv` waiting for it: deadlock. Hand those to the join
-            // point instead, which runs them inline.
-            #[cfg(feature = "parallel")]
-            if rayon::current_num_threads() > 1 {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let mut task = task;
-                rayon::spawn(move || {
-                    task.run();
-                    let _ = tx.send(task);
-                });
-                *self.deferred_bvh.get_mut().unwrap() = Some(rx);
-            } else {
-                self.deferred_bvh_inline = Some(task);
-            }
-
-            #[cfg(not(feature = "parallel"))]
-            {
-                self.deferred_bvh_inline = Some(task);
-            }
-        }
+        self.deferred_bvh = broad_phase.take_deferred_optimize();
 
         self.counters.cd.broad_phase_time.pause();
         self.counters.cd.narrow_phase_time.resume();
@@ -264,20 +217,18 @@ impl PhysicsPipeline {
             let soft_bodies: &SoftBodySet = soft_bodies;
             self.active_body_handles.clear();
             self.active_body_handles.extend(islands.active_bodies());
-            let bodies_ptr = core::sync::atomic::AtomicPtr::new(bodies as *mut RigidBodySet);
+            let raw_bodies = bodies.bodies.raw_mut();
             let persistent = &islands.persistent;
             let chunk_results: Vec<BodyUpdateChunkResult> = self
                 .active_body_handles
                 .par_chunks(256)
                 .map(|chunk| {
-                    // SAFETY: every body handle is distinct, so the mutated bodies are disjoint.
-                    let bodies =
-                        unsafe { &mut *bodies_ptr.load(core::sync::atomic::Ordering::Relaxed) };
                     let mut any_extra = false;
                     let mut chunk_bid = None;
                     let mut observations = Vec::new();
                     for handle in chunk {
-                        let rb = bodies.index_mut_internal(*handle);
+                        // SAFETY: every body handle is distinct, so the mutated bodies are disjoint.
+                        let rb = unsafe { raw_bodies.get_mut(handle.0) };
                         IslandManager::update_body_energy(rb, soft_bodies, dt, length_unit);
                         let effective_mass = rb.mprops.effective_mass();
                         rb.forces
@@ -336,14 +287,6 @@ impl PhysicsPipeline {
             .stages
             .island_constraints_collection_time
             .resume();
-        // Per-body contact-color masks for coloring joints in the contacts' color space, captured
-        // type-erased before the narrow-phase is mutably borrowed for the solver scope.
-        // SAFETY (used below): nothing mutates the narrow-phase while the solver runs.
-        let contact_color_masks = ErasedColorMasks::erase(narrow_phase.body_solver_color_masks());
-
-        // Raw parts of the solver-facing manifold store, captured before the shared graph borrow
-        // below. SAFETY (used below): the contact graph is not mutated while the solvers run.
-        let manifold_store_parts = narrow_phase.manifold_store_parts();
         // Incrementally reconcile the persistent per-color solver contact graph with this
         // step's changed contacts. The assemblies consume the buckets directly — nothing
         // is collected, selected or sorted per step.
@@ -367,13 +310,6 @@ impl PhysicsPipeline {
         // kinematics; effective forces by the fused traversal above.
         self.counters.stages.solver_time.resume();
 
-        // Manifold store: raw ContactRef resolution for constraint generation and impulse
-        // writeback. SAFETY: parts captured above; the contact graph is not mutated for
-        // the rest of the step (solver scope).
-        let manifold_store = unsafe {
-            crate::dynamics::solver::manifold_store::ManifoldStore::from_parts(manifold_store_parts)
-        };
-
         // Solve the single awake island. The staged solver is the only solver: a parallel
         // build fans the colored constraints across `num_threads` workers; otherwise
         // `num_threads` = 1 and it runs inline, skipping all cross-worker coordination.
@@ -392,8 +328,6 @@ impl PhysicsPipeline {
                 integration_parameters,
                 islands,
                 bodies,
-                narrow_phase.solver_graph(),
-                &manifold_store,
                 impulse_joints.joints_mut(),
                 &self.joint_constraint_indices,
                 joint_assembly_epoch,
@@ -401,7 +335,6 @@ impl PhysicsPipeline {
                 soft_bodies,
                 narrow_phase,
                 colliders,
-                unsafe { contact_color_masks.as_slice() },
             );
             // The soft-body surface contacts live outside the solver contact graph: write their
             // impulses back to the manifolds (contact-force events, warm start) here.
@@ -420,5 +353,97 @@ impl PhysicsPipeline {
         );
 
         self.counters.stages.solver_time.pause();
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+#[test]
+fn deferred_refit_preserves_tree_and_pair_order() {
+    use crate::geometry::{Aabb, ActiveCollisionTypes, BroadPhasePairEvent, ColliderBuilder};
+    use parry::partitioning::TraversalAction;
+
+    let replay = |leaves: usize| {
+        let params = IntegrationParameters::default();
+        let mut broad = BroadPhaseBvh::new();
+        let mut colliders = ColliderSet::new();
+        let mut bodies = RigidBodySet::new();
+        let bounds = |x| Aabb::from_half_extents(Vector::X * x, Vector::splat(0.5));
+        for i in 0..leaves {
+            let h = colliders.insert(
+                ColliderBuilder::ball(0.5)
+                    .translation(Vector::X * (4.0 * (i & !1) as Real + (i % 2) as Real * 0.5))
+                    .active_collision_types(ActiveCollisionTypes::all()),
+            );
+            broad.set_aabb(&params, h, bounds(4.0 * i as Real));
+        }
+        broad.update(&params, &colliders, &bodies, &[], &[], &mut Vec::new());
+        // Move odd leaves onto their left neighbor to generate ordered pair additions.
+        for (i, (h, _)) in colliders.iter().enumerate() {
+            if i % 2 == 1 {
+                broad.set_aabb(&params, h, bounds(4.0 * (i - 1) as Real + 0.5));
+            }
+        }
+        let mut pipeline = PhysicsPipeline::new();
+        let mut narrow = NarrowPhase::new();
+        pipeline.detect_collisions(
+            &params,
+            &mut IslandManager::new(),
+            &mut broad,
+            &mut narrow,
+            &mut bodies,
+            &mut colliders,
+            &ImpulseJointSet::new(),
+            &MultibodyJointSet::new(),
+            &[],
+            &[],
+            &(),
+            &(),
+            false,
+            &SoftBodySet::new(),
+        );
+        assert!(pipeline.deferred_bvh.is_some());
+        assert_eq!(broad.tree.leaf_count(), 0);
+        let pairs: Vec<_> = pipeline
+            .broad_phase_events
+            .iter()
+            .map(|e| match e {
+                BroadPhasePairEvent::AddPair(pair) => *pair,
+                BroadPhasePairEvent::DeletePair(_) => panic!("unexpected pair deletion"),
+            })
+            .collect();
+        assert_eq!(pairs.len(), leaves / 2);
+        pipeline.join_deferred_bvh_optimize(&mut broad);
+        let mut nodes = Vec::new();
+        broad.tree.traverse_indexed(None, |node, index| {
+            nodes.push((index, *node));
+            TraversalAction::Continue
+        });
+        assert_eq!(broad.tree.leaf_count() as usize, leaves);
+        let contacts: Vec<_> = narrow
+            .contact_pairs()
+            .map(|pair| {
+                let manifolds = pair.solver_manifolds();
+                assert_eq!(manifolds.len(), 1);
+                let distance = manifolds[0].points[0].dist;
+                assert_eq!(distance, -0.5);
+                (pair.collider1, pair.collider2, distance)
+            })
+            .collect();
+        assert_eq!(contacts.len(), leaves / 2);
+        (pairs, nodes, contacts)
+    };
+    for leaves in [2047, 2048, 2100] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let expected = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| replay(leaves));
+        for result in pool.broadcast(|_| replay(leaves)) {
+            assert_eq!(result, expected);
+        }
     }
 }

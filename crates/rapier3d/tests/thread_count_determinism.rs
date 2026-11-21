@@ -313,3 +313,74 @@ fn identical_results_for_any_worker_count() {
         }
     }
 }
+
+#[test]
+fn padded_joint_bundles_match_scalar_overflow_across_pool_sizes() {
+    let replay = |threads| rapier3d::rayon::ThreadPoolBuilder::new().num_threads(threads)
+        .build().unwrap().install(|| {
+            let mut world = PhysicsWorld::new();
+            world.integration_parameters.warmstart_joints = true;
+            let fixed = world.bodies.insert(RigidBodyBuilder::fixed());
+            for i in 0..269 {
+                let pos = Vector::X * i as Real;
+                let body = world.bodies.insert(RigidBodyBuilder::dynamic()
+                    .translation(pos).additional_mass(1.0).linvel(Vector::new(0.3, 0.5, 0.7)));
+                let mut joint = GenericJoint::new(JointAxesMask::LIN_Y | JointAxesMask::LIN_Z);
+                joint.set_local_anchor1(pos);
+                if i % 3 == 0 {joint.set_motor_velocity(JointAxis::LinX, 0.4, 1.0);}
+                world.impulse_joints.insert(fixed, body, joint, true);
+            }
+            let mut history = Vec::new();
+            for _ in 0..5 {
+                world.step();
+                let rows: Vec<_> = world.impulse_joints.iter().flat_map(|(_,j)|
+                    j.impulses.iter().map(|x| x.to_bits()).chain([j.data.motors[0].impulse.to_bits()])
+                ).collect();
+                history.push((snapshot(&world.bodies), rows));
+            }
+            history
+        });
+    assert_eq!(replay(1), replay(4));
+}
+
+#[cfg(feature = "unsync-callbacks")]
+#[test]
+fn solver_contact_hooks_replay_in_pair_order_on_the_caller() {
+    use std::cell::RefCell;
+    use std::thread::{ThreadId, current};
+    struct Hooks(ThreadId, RefCell<Vec<(ColliderHandle, ColliderHandle, bool)>>);
+    impl PhysicsHooks for Hooks {
+        fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+            assert_eq!(self.0, current().id());
+            self.1.borrow_mut().push((c.collider1, c.collider2, false));
+            Some(SolverFlags::default())
+        }
+        fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+            assert_eq!(self.0, current().id());
+            self.1.borrow_mut().push((c.collider1, c.collider2, true));
+            let index = self.1.borrow().len() as u32;
+            let rigid = c.rigid_mut().unwrap();
+            *rigid.user_data = index;
+            *rigid.friction = (index % 8) as Real * 0.125;
+        }
+    }
+    let replay = |threads| rapier3d::rayon::ThreadPoolBuilder::new().num_threads(threads)
+        .build().unwrap().install(|| {
+            let mut world = PhysicsWorld::new();
+            world.insert(RigidBodyBuilder::fixed(), ColliderBuilder::cuboid(300.0, 0.5, 2.0));
+            for i in 0..129 {
+                let mut flags = ActiveHooks::MODIFY_SOLVER_CONTACTS;
+                if i % 3 == 0 { flags |= ActiveHooks::FILTER_CONTACT_PAIRS; }
+                world.insert(RigidBodyBuilder::dynamic().translation(Vector::new(i as Real * 2.0, 0.9, 0.0))
+                    .linvel(Vector::X), ColliderBuilder::ball(0.5).active_hooks(flags));
+            }
+            let hooks = Hooks(current().id(), RefCell::default());
+            for _ in 0..4 { world.step_with_events(&hooks, &()); }
+            assert!(hooks.1.borrow().len() >= 129);
+            let manifolds: Vec<_> = world.narrow_phase.contact_pairs().flat_map(|pair|
+                pair.solver_manifolds().iter().map(|m| (m.data.user_data, m.data.friction.to_bits(), m.data.solver_contacts.len()))
+            ).collect();
+            (hooks.1.into_inner(), snapshot(&world.bodies), manifolds)
+        });
+    assert_eq!(replay(1), replay(4));
+}

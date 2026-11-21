@@ -1,19 +1,4 @@
-//! Regression test for the deferred BVH optimization on a single-worker pool.
-//!
-//! The broad-phase defers its (quality-only) optimization pass in every build, so the
-//! tree this step's pair traversal walked stays un-optimized until the join point —
-//! that is what keeps a `parallel` build and a non-`parallel` build on the same tree.
-//! Only the *execution* needs a spare worker.
-//!
-//! `step()` runs inside the dedicated pool (`PhysicsPipeline::step`), so with a
-//! single-worker pool the step body *is* the pool's only thread. Handing the pass to
-//! `rayon::spawn` there queues it behind the `recv` that waits for it, and the step
-//! never returns. The fix routes those to `join_deferred_bvh_optimize`, which runs
-//! them inline.
-//!
-//! Symptom when it regresses: `step()` hangs on the first step that defers a pass —
-//! not the first step of the run, since the optimizer only fires once enough
-//! quality-degrading changes accumulate.
+//! A scene with frequent leaf updates must complete on a one-worker dedicated pool.
 // The pool API this drives is compiled out by `unsync-callbacks`.
 #![cfg(all(feature = "parallel", not(feature = "unsync-callbacks")))]
 
@@ -77,14 +62,7 @@ fn single_worker_pool_steps_to_completion() {
 
     match rx.recv_timeout(TIMEOUT) {
         Ok(()) => {}
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "step() made no progress for {TIMEOUT:?} on a single-worker pool. The \
-             deferred BVH optimization was handed to `rayon::spawn` with no spare \
-             worker to run it: the step blocks in `join_deferred_bvh_optimize`'s \
-             `recv` while the task it waits for is queued behind that very step. \
-             Check that `solve.rs` only spawns when `current_num_threads() > 1` and \
-             otherwise leaves the task to `deferred_bvh_inline`."
-        ),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("scene did not complete within {TIMEOUT:?}"),
         Err(mpsc::RecvTimeoutError::Disconnected) => panic!("stepping thread died"),
     }
 }
