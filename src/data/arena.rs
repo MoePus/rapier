@@ -1189,3 +1189,54 @@ impl<T> ops::IndexMut<Index> for Arena<T> {
         self.get_mut(index).expect("No element at index")
     }
 }
+
+/// Disjoint element-pointer view over a frozen [`Arena`].
+#[cfg(feature = "alloc")]
+pub(crate) struct RawArena<'a, T> {
+    borrow: core::marker::PhantomData<&'a mut [Entry<T>]>,
+    items: *mut Entry<T>,
+    len: usize,
+}
+
+#[cfg(feature = "alloc")]
+unsafe impl<T: Send> Send for RawArena<'_, T> {}
+#[cfg(feature = "alloc")]
+unsafe impl<T: Send + Sync> Sync for RawArena<'_, T> {}
+
+#[cfg(feature = "alloc")]
+impl<T> Arena<T> {
+    #[inline]
+    pub(crate) fn raw_mut(&mut self) -> RawArena<'_, T> {
+        RawArena {
+            borrow: core::marker::PhantomData,
+            items: self.items.as_mut_ptr(),
+            len: self.items.len(),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a, T> RawArena<'a, T> {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            borrow: core::marker::PhantomData,
+            items: core::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    /// # Safety
+    /// The arena must remain live and structurally frozen throughout the borrow.
+    /// Until the reference expires, exclude every other read or write of that
+    /// slot, including through this view on the same thread.
+    #[inline]
+    pub(crate) unsafe fn get_mut(&self, idx: Index) -> &'a mut T {
+        let i = idx.index as usize;
+        assert!(i < self.len, "No element at index");
+        match unsafe { &mut *self.items.add(i) } {
+            Entry::Occupied { generation, value } if *generation == idx.generation => value,
+            _ => panic!("No element at index"),
+        }
+    }
+}

@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 //! One solve pass of a substep: soft-body prepare, joint colors, worker-0 joint overflow,
 //! soft-body colors/shape constraints/serial constraints, contact colors, then the worker-0 contact
 //! overflow (all completion-gated stages).
@@ -21,14 +22,14 @@ pub(super) unsafe fn solve_pass(
     soft_update: bool,
     soft_warmstart: Option<Real>,
     params: &IntegrationParameters,
-    solved_dt: Real,
+    contact_rhs_time: Option<Real>,
 ) -> usize {
     let group = &ctx.groups[group_index];
     let sync = ctx.sync;
     // Soft-body work of this group: the set is shared and immutable in shape during the solve, so
     // every worker takes the same branches. Soft constraints are springs solved once per substep,
     // in the biased pass only; a relax-pass re-solve leaves both passes fighting over one impulse.
-    let soft_ref = unsafe { &*ctx.soft_constraints };
+    let soft_ref = &ctx.soft_constraints;
     let has_soft = !soft_ref.is_empty() && !wo_bias;
     // Particle attachments are joints: solved in both passes, right after the joints.
     let has_attachments =
@@ -43,8 +44,8 @@ pub(super) unsafe fn solve_pass(
         && !soft_ref.groups[group_index].overlap_constraints.is_empty()
     {
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             for oi in soft.groups[group_index].overlap_constraints.clone() {
                 soft.warmstart_overlap_constraint(oi, solver_bodies);
             }
@@ -65,8 +66,8 @@ pub(super) unsafe fn solve_pass(
             // SAFETY: each awake body is claimed by exactly one worker per stage, and the
             // prepare only writes that body's own records and its own particles' velocities
             // (soft bodies share no particle).
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
-            let soft = unsafe { &mut *ctx.soft_constraints };
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
             let claimed_len = claimed.len();
             for ai in claimed {
                 soft.prepare_awake_body(ai, solver_bodies, soft_update);
@@ -85,8 +86,8 @@ pub(super) unsafe fn solve_pass(
     let has_clusters = !soft_ref.is_empty() && soft_ref.group_has_clusters(group_index);
     if has_clusters {
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             soft.gather_clusters(group_index, solver_bodies);
             sync.complete(stage, 1, 1);
         }
@@ -104,43 +105,29 @@ pub(super) unsafe fn solve_pass(
     let solve_joint = |joint_id: usize| {
         // SAFETY: constraints of a same color (or claimed by worker 0's exclusive
         // overflow stage) touch bodies no other concurrent constraint touches.
-        let vs = unsafe { &mut *ctx.velocity_solver };
-        let joints = unsafe { &mut *ctx.joint_constraints };
-        for row in ctx.joint_rows[joint_id].clone() {
-            let c = &mut joints.velocity_constraints[row];
-            if wo_bias {
-                c.remove_bias_from_rhs();
-            }
-            if warmstart_joints {
-                c.warmstart(&mut vs.solver_bodies);
-            }
-            c.solve(&mut vs.solver_bodies);
-        }
+        let rows = unsafe { ctx.scalar_rows.range_mut(ctx.scalar_builders[joint_id].rows.clone()) };
+        JointConstraintsSet::solve_scalar_bundle(rows, &mut unsafe { ctx.solver_bodies.claimed() },
+            wo_bias,
+            warmstart_joints,
+        );
     };
     let solve_joint_chunk = |chunk_id: usize| {
         // SAFETY: same argument as `solve_joint`; the lanes of a chunk share a color, so are
         // pairwise body-disjoint (padding lanes replicate lane 0 and recompute its exact
         // values, so their duplicated scatter is value-identical).
-        let vs = unsafe { &mut *ctx.velocity_solver };
-        let joints = unsafe { &mut *ctx.joint_constraints };
-        for row in ctx.joint_chunk_rows[chunk_id].clone() {
-            let c = &mut joints.simd_velocity_constraints[row];
-            if wo_bias {
-                c.remove_bias_from_rhs();
-            }
-            if warmstart_joints {
-                c.warmstart(&mut vs.solver_bodies);
-            }
-            c.solve(&mut vs.solver_bodies);
-        }
+        let rows = unsafe { ctx.wide_rows.range_mut(ctx.wide_builders[chunk_id].rows.clone()) };
+        JointConstraintsSet::solve_wide_bundle(rows, &mut unsafe { ctx.solver_bodies.claimed() },
+            wo_bias,
+            warmstart_joints,
+        );
     };
     let solve_chunk = |chunk_id: usize| {
         // SAFETY: same argument as `solve_joint`.
-        let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+        let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
         #[cfg(feature = "dim3")]
         if ctx.use_twist {
             let c = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-            if wo_bias {
+            if let Some(solved_dt) = contact_rhs_time {
                 // Positions were integrated after the biased pass: update the unbiased rhs
                 // from the current poses (reusing pre-integration separations
                 // destabilizes stack rocking).
@@ -151,7 +138,7 @@ pub(super) unsafe fn solve_pass(
         }
         if !ctx.use_twist {
             let c = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
-            if wo_bias {
+            if let Some(solved_dt) = contact_rhs_time {
                 let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
                 builder.update_rhs_wo_bias(params, solved_dt, solver_bodies, c);
             }
@@ -164,13 +151,9 @@ pub(super) unsafe fn solve_pass(
     // re-imposed after a heavier body's contacts lets it push through (heavy cube on a spring-hung
     // ball). Generic constraints exist only single-group; vec lengths are fixed once laid out.
     let has_generic_joints = ctx.groups.len() == 1
-        && !unsafe { &*ctx.joint_constraints }
-            .generic_velocity_constraints
-            .is_empty();
+        && ctx.generic_joints.len() != 0;
     let has_generic_contacts = ctx.groups.len() == 1
-        && !unsafe { &*ctx.contact_constraints }
-            .generic_velocity_constraints
-            .is_empty();
+        && ctx.generic_contacts.len() != 0;
 
     // Joint color stages (ascending color id; parallel within a color:
     // constraints of a color touch pairwise-disjoint bodies). Only this group's
@@ -207,11 +190,10 @@ pub(super) unsafe fn solve_pass(
             }
 
             if has_attachments {
-                let soft = unsafe { &mut *ctx.soft_constraints };
-                let vs = unsafe { &mut *ctx.velocity_solver };
+                let soft = &mut unsafe {ctx.soft_constraints.claimed()};
                 soft.solve_attachments(
                     group_index,
-                    &mut vs.solver_bodies,
+                    &mut unsafe { ctx.solver_bodies.claimed() },
                     wo_bias,
                     soft_update,
                     soft_warmstart,
@@ -219,21 +201,15 @@ pub(super) unsafe fn solve_pass(
             }
 
             if has_generic_joints {
-                let joints = unsafe { &mut *ctx.joint_constraints };
-                let vs = unsafe { &mut *ctx.velocity_solver };
-                let JointConstraintsSet {
-                    generic_jacobians,
-                    generic_velocity_constraints,
-                    ..
-                } = joints;
-                for c in generic_velocity_constraints.iter_mut() {
+                let generic_jacobians = unsafe { &*ctx.joint_jacobians };
+                for c in unsafe { ctx.generic_joints.range_mut(0..ctx.generic_joints.len()) } {
                     if wo_bias {
                         c.remove_bias_from_rhs();
                     }
                     c.solve(
                         generic_jacobians,
-                        &mut vs.solver_bodies,
-                        &mut vs.generic_solver_vels,
+                        &mut unsafe { ctx.solver_bodies.claimed() },
+                        unsafe { &mut *ctx.generic_vels },
                     );
                 }
             }
@@ -292,8 +268,8 @@ pub(super) unsafe fn solve_pass(
             let mut done = 0;
             while let Some(claimed) = sync.claim(stage, chunk_range, 1, worker_id) {
                 // SAFETY: chunks of a same color touch pairwise-disjoint solver bodies.
-                let soft = unsafe { &mut *ctx.soft_constraints };
-                let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+                let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
                 let claimed_len = claimed.len();
                 for chunk in claimed {
                     soft.solve_contact_chunk(
@@ -322,8 +298,8 @@ pub(super) unsafe fn solve_pass(
 
         // The serial tail of the soft contacts.
         if has_soft_contacts {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             for chunk in soft.groups[group_index].contact_serial.clone() {
                 soft.solve_contact_chunk(
                     chunk,
@@ -337,17 +313,15 @@ pub(super) unsafe fn solve_pass(
         }
 
         if has_generic_contacts {
-            let contacts = unsafe { &mut *ctx.contact_constraints };
-            let vs = unsafe { &mut *ctx.velocity_solver };
-            let jac = &contacts.generic_jacobians;
-            for c in contacts.generic_velocity_constraints.iter_mut() {
+            let jac = ctx.contact_jacobians;
+            for c in unsafe { ctx.generic_contacts.range_mut(0..ctx.generic_contacts.len()) } {
                 if wo_bias {
                     c.remove_cfm_and_bias_from_rhs();
                 }
                 c.solve(
                     jac,
-                    &mut vs.solver_bodies,
-                    &mut vs.generic_solver_vels,
+                    &mut unsafe { ctx.solver_bodies.claimed() },
+                    unsafe { &mut *ctx.generic_vels },
                     true,
                     solve_friction,
                 );
@@ -362,8 +336,8 @@ pub(super) unsafe fn solve_pass(
         // warm-started by the first sweep): a torn body's structure gets the substep's last word;
         // the rest stay with the contacts (re-solving them re-violates contacts). Worker 0, serial.
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             soft.resweep_strained_constraints(group_index, solver_bodies);
             sync.complete(stage, 1, 1);
         }
@@ -377,8 +351,8 @@ pub(super) unsafe fn solve_pass(
      */
     if has_clusters {
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             soft.scatter_clusters(group_index, solver_bodies);
             sync.complete(stage, 1, 1);
         }
@@ -400,7 +374,7 @@ unsafe fn solve_soft_constraints(
     soft_warmstart: Option<Real>,
 ) -> usize {
     let sync = ctx.sync;
-    let soft_ref = unsafe { &*ctx.soft_constraints };
+    let soft_ref = &ctx.soft_constraints;
     let sg = soft_ref.groups[group_index].clone();
     let min_strain = ctx.base_params.soft_bodies.resweep_strain;
     for color_range in &soft_ref.color_ranges[sg.colors.clone()] {
@@ -413,8 +387,8 @@ unsafe fn solve_soft_constraints(
             worker_id,
         ) {
             // SAFETY: rows of a same color touch pairwise-disjoint particles.
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             let claimed_len = claimed.len();
             for idx in claimed {
                 soft.solve_color_constraint(
@@ -442,8 +416,8 @@ unsafe fn solve_soft_constraints(
         ) {
             // SAFETY: without per-cluster shape matching, shape constraints touch one particle each,
             // all distinct.
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             let claimed_len = claimed.len();
             for constraint_id in claimed {
                 soft.solve_shape_constraint(
@@ -461,8 +435,8 @@ unsafe fn solve_soft_constraints(
         // Per-cluster shape matching can give one particle several constraints: solved serially by
         // worker 0 (cluster shape constraints are few).
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             for constraint_id in sg.shape_constraints.clone() {
                 soft.solve_shape_constraint(
                     constraint_id,
@@ -481,8 +455,8 @@ unsafe fn solve_soft_constraints(
         || !sg.overlap_constraints.is_empty()
     {
         if worker_id == 0 {
-            let soft = unsafe { &mut *ctx.soft_constraints };
-            let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+            let soft = &mut unsafe {ctx.soft_constraints.claimed()};
+            let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
             for idx in 0..sg.serial.len() {
                 soft.solve_color_constraint(
                     &sg.serial,

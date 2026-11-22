@@ -487,6 +487,7 @@ impl SoftConstraintsSet {
                 .collect();
 
             self.awake.push(AwakeSoftBody {
+                element_rows: 0..0,
                 ptr: sb as *mut SoftBody,
                 handle,
                 group,

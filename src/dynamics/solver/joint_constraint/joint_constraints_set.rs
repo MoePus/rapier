@@ -1,6 +1,8 @@
+// Formal source pin: formal/RapierVerify/JointRowVelocityFold.lean sha256:e2f16fdf469b31367c5613d5e60a126992db73111c844a0d72799ef5a481ba11
 use crate::alloc_prelude::*;
+use crate::dynamics::solver::solver_body::SolverBodies;
 use crate::dynamics::solver::{
-    AnyJointConstraintMut, GenericJointConstraint, JointGenericExternalConstraintBuilder,
+    GenericJointConstraint, JointGenericExternalConstraintBuilder,
     JointGenericInternalConstraintBuilder,
 };
 use crate::dynamics::{JointGraphEdge, MultibodyJointSet, RigidBodySet};
@@ -30,6 +32,72 @@ pub struct JointConstraintsSet {
 }
 
 impl JointConstraintsSet {
+    pub fn solve_scalar_bundle(
+        rows: &mut [JointConstraint<Real, 1>],
+        bodies: &mut SolverBodies,
+        unbiased: bool,
+        warmstart: bool,
+    ) {
+        let Some(head) = rows.first() else { return };
+        let (a, b) = (head.solver_vel1[0], head.solver_vel2[0]);
+        debug_assert!(
+            rows.iter()
+                .all(|r| r.solver_vel1 == [a] && r.solver_vel2 == [b])
+        );
+        let (mut v1, mut v2) = (bodies.get_vel(a), bodies.get_vel(b));
+        let slots = bodies.vels.len();
+        JointConstraint::solve_rows(rows, &mut v1, &mut v2, unbiased, warmstart, |x, y| {
+            if b as usize >= slots {
+                *y = Default::default();
+            }
+            if a as usize >= slots {
+                *x = Default::default();
+            } else if a == b {
+                *x = *y;
+            }
+        });
+        bodies.set_vel(a, v1);
+        bodies.set_vel(b, v2);
+    }
+
+    pub fn solve_wide_bundle(
+        rows: &mut [JointConstraint<SimdReal, SIMD_WIDTH>],
+        bodies: &mut SolverBodies,
+        unbiased: bool,
+        warmstart: bool,
+    ) {
+        use na::SimdValue;
+        use parry::math::SimdBool;
+        use simba::simd::SimdBool as _;
+
+        let Some(head) = rows.first() else { return };
+        let (a, b) = (head.solver_vel1, head.solver_vel2);
+        debug_assert!(
+            rows.iter()
+                .all(|r| r.solver_vel1 == a && r.solver_vel2 == b)
+        );
+        let (mut v1, mut v2) = (bodies.gather_vels(a), bodies.gather_vels(b));
+        let fixed1 = SimdBool::from(a.map(|id| id as usize >= bodies.vels.len()));
+        let fixed2 = SimdBool::from(b.map(|id| id as usize >= bodies.vels.len()));
+        let alias = SimdBool::from(core::array::from_fn(|i| a[i] == b[i]));
+        JointConstraint::solve_rows(rows, &mut v1, &mut v2, unbiased, warmstart, |x, y| {
+            if fixed2.any() {
+                y.linear = y.linear.select(!fixed2, Default::default());
+                y.angular = y.angular.select(!fixed2, Default::default());
+            }
+            if alias.any() {
+                x.linear = y.linear.select(alias, x.linear);
+                x.angular = y.angular.select(alias, x.angular);
+            }
+            if fixed1.any() {
+                x.linear = x.linear.select(!fixed1, Default::default());
+                x.angular = x.angular.select(!fixed1, Default::default());
+            }
+        });
+        bodies.scatter_vels(a, v1);
+        bodies.scatter_vels(b, v2);
+    }
+
     pub fn new() -> Self {
         Self {
             generic_jacobians: DVector::zeros(0),
@@ -44,25 +112,6 @@ impl JointConstraintsSet {
         }
     }
 
-    // Returns the generic jacobians and a mutable iterator through all the constraints.
-    pub fn iter_constraints_mut(
-        &mut self,
-    ) -> (&DVector, impl Iterator<Item = AnyJointConstraintMut<'_>>) {
-        let jac = &self.generic_jacobians;
-        let a = self
-            .generic_velocity_constraints
-            .iter_mut()
-            .map(AnyJointConstraintMut::Generic);
-        let b = self
-            .velocity_constraints
-            .iter_mut()
-            .map(AnyJointConstraintMut::Rigid);
-        let c = self
-            .simd_velocity_constraints
-            .iter_mut()
-            .map(AnyJointConstraintMut::SimdRigid);
-        (jac, a.chain(b).chain(c))
-    }
 }
 
 impl JointConstraintsSet {
@@ -140,10 +189,4 @@ impl JointConstraintsSet {
             .resize(num_constraints, GenericJointConstraint::invalid());
     }
 
-    pub fn writeback_impulses(&mut self, joints_all: &mut [JointGraphEdge]) {
-        let (_, constraints) = self.iter_constraints_mut();
-        for mut c in constraints {
-            c.writeback_impulses(joints_all);
-        }
-    }
 }

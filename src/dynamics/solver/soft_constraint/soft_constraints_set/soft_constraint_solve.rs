@@ -10,7 +10,7 @@ use crate::utils::{AngularInertiaOps, ComponentMul, DotProduct};
 
 use super::*;
 
-impl SoftConstraintsSet {
+impl SoftSolver<'_> {
     /// Solves (or warm-starts) one volume-piece constraint on the given solver bodies.
     pub fn solve_volume_constraint(
         &mut self,
@@ -107,7 +107,7 @@ impl SoftConstraintsSet {
         let grads = &self.overlap_grads[constraint.grads.clone()];
         let fem_sides = &self.overlap_fem_sides
             [constraint.fem_sides.start as usize..constraint.fem_sides.end as usize];
-        let pool = &self.fem_responses;
+        let pool = &self.fem_responses[0..self.fem_responses.len()];
         if constraint.warm_pending {
             constraint.warm_pending = false;
             let warm_impulses = &self.overlap_warm_impulses[constraint.grads.clone()];
@@ -165,7 +165,7 @@ impl SoftConstraintsSet {
         let grads: &[(u32, Real, Vector, Vector)] = &self.overlap_grads[constraint.grads.clone()];
         let fem_sides = &self.overlap_fem_sides
             [constraint.fem_sides.start as usize..constraint.fem_sides.end as usize];
-        let pool = &self.fem_responses;
+        let pool = &self.fem_responses[0..self.fem_responses.len()];
         let mut w = 0.0;
         let mut g_max: Real = 0.0;
         for &(slot, im, g, _) in grads {
@@ -270,11 +270,6 @@ impl SoftConstraintsSet {
     }
 
     /// Total number of element constraints (scalar + elastic-cell blocks), the writeback stage's domain.
-    #[inline]
-    pub fn num_element_constraints(&self) -> usize {
-        self.scalar_constraints.len() + self.elastic_constraints.len()
-    }
-
     /// Updates, optionally warm-starts, and solves the `idx`-th constraint of `range` (virtual
     /// index over the color's scalar then block constraints); an update also records whether it
     /// is strained past `min_strain` (see [`Self::resweep_strained_constraints`]).
@@ -360,7 +355,7 @@ impl SoftConstraintsSet {
         warmstart: Option<Real>,
     ) {
         let constraint = &mut self.shape_constraints[constraint_id];
-        let pool = &self.fem_responses;
+        let pool = &self.fem_responses[0..self.fem_responses.len()];
         if update {
             constraint.update(bodies);
         }
@@ -381,7 +376,7 @@ impl SoftConstraintsSet {
         update: bool,
         warmstart: Option<Real>,
     ) {
-        let pool: &[Vector] = &self.fem_responses;
+        let pool = &self.fem_responses[0..self.fem_responses.len()];
         for constraint in &mut self.attachments[self.groups[group].attachments.clone()] {
             if update {
                 constraint.update(bodies, wo_bias);

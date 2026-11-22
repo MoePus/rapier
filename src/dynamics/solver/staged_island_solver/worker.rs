@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 //! The stage machine executed by every worker: solver-body init, constraint
 //! generation, the per-group substep loop, and the impulse/rigid-body
 //! writeback stages.
@@ -6,7 +7,7 @@ use core::sync::atomic::Ordering;
 
 #[cfg(feature = "dim3")]
 use crate::dynamics::rigid_body::gyroscopic_corrected_angvel;
-use crate::dynamics::solver::JointConstraintsSet;
+use crate::dynamics::solver::VelocitySolver;
 use crate::dynamics::solver::contact_constraint::ContactWithCoulombFrictionBuilder;
 #[cfg(feature = "dim3")]
 use crate::dynamics::solver::contact_constraint::ContactWithTwistFrictionBuilder;
@@ -30,6 +31,7 @@ const MAX_ROTATION: Real = core::f64::consts::FRAC_PI_4 as Real;
 
 /// The stage machine executed by every worker. See [`SharedCtx`] for the safety contract.
 pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
+    let has_multibodies = !ctx.multibody_roots.is_empty();
     let sync = ctx.sync;
     let num_chunks = ctx.num_chunks;
     let all_chunks = 0..num_chunks;
@@ -51,7 +53,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             let claimed_len = claimed.len();
             for i in claimed {
                 let handle = ctx.island_bodies[i];
-                if ctx.has_multibodies {
+                if has_multibodies {
                     let multibodies = unsafe { &*ctx.multibodies };
                     if multibodies.rigid_body_link(handle).is_some() {
                         continue;
@@ -61,8 +63,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 let bodies = unsafe { &*ctx.bodies };
                 let rb = &bodies[handle];
                 debug_assert_eq!(rb.ids.active_set_id, i as u32);
-                let vs = unsafe { &mut *ctx.velocity_solver };
-                vs.solver_bodies.copy_from(i, rb);
+                unsafe { ctx.solver_bodies.claimed() }.copy_from(i, rb);
 
                 // The per-substep external-force increment, baked with the
                 // slot's group substep dt (groups are few; the scan is cheap).
@@ -72,7 +73,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     .find(|g| g.bodies.contains(&i))
                     .map(|g| g.dt)
                     .unwrap_or(ctx.groups[0].dt);
-                let incr = &mut vs.solver_vels_increment[i];
+                let incr = &mut unsafe { ctx.increments.range_mut(i..i+1) }[0];
                 incr.angular = rb.mprops.effective_world_inv_inertia * rb.forces.torque * slot_dt;
                 incr.linear = rb.forces.force * rb.mprops.effective_inv_mass * slot_dt;
 
@@ -80,7 +81,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 // stage; record the body's diagonal local inertia here.
                 #[cfg(feature = "dim3")]
                 {
-                    let gyro = &mut vs.solver_gyro[i];
+                    let gyro = &mut unsafe { ctx.gyro.range_mut(i..i+1) }[0];
                     // Only dynamic bodies: a kinematic body's velocity is
                     // user-prescribed and must not be altered by the solver.
                     if rb.forces.gyroscopic_forces_enabled && rb.is_dynamic() && !rb.is_sleeping() {
@@ -107,7 +108,6 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
      * Stage: generate SIMD contact constraints (parallel over claimed chunk slots).
      */
     {
-        let bodies = unsafe { &*ctx.bodies };
         let mut done = 0;
         let mut local_bouncy = false;
         while let Some(claimed) = sync.claim(
@@ -146,7 +146,8 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 });
                 // SAFETY: reads solver bodies (no other writer during this stage),
                 //         writes the claimed constraint slot only.
-                let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
+                let solver_bodies = &ctx.solver_bodies;
+                let bodies = unsafe {&*ctx.bodies};
 
                 #[cfg(feature = "dim3")]
                 if ctx.use_twist {
@@ -204,7 +205,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
     // constraint-generation barrier so every worker agrees. Bounce-free steps (the common
     // case) skip the end-of-step restitution stages entirely.
     let has_bouncy = unsafe { &*ctx.any_bouncy }.load(Ordering::Relaxed);
-    let has_soft = !unsafe { &*ctx.soft_constraints }.is_empty();
+    let has_soft = !ctx.soft_constraints.is_empty();
     // Soft bodies solved by the FEM path: their implicit elastic step is one stage per substep,
     // and their pass stages live in `solve_pass`. Read-only during the solve, so every worker
     // takes the same branches.
@@ -227,7 +228,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             for index in claimed {
                 // SAFETY: one worker per claimed index; the body writes only its own system,
                 // pool ranges and constraint sides.
-                unsafe { soft_fem.compute_responses(index, ctx.soft_constraints) };
+                unsafe { soft_fem.compute_responses(index, &mut ctx.soft_constraints.claimed()) };
             }
             done += claimed_len;
         }
@@ -279,13 +280,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 let stage_work = num_group_bodies + 1;
                 let mut done = 0;
                 while let Some(claimed) = sync.claim(stage, &group_slots, BODY_BATCH, worker_id) {
-                    let vs = unsafe { &mut *ctx.velocity_solver };
+                    let mut solver_bodies = unsafe { ctx.solver_bodies.claimed() };
                     let claimed_len = claimed.len();
                     for i in claimed {
                         let i = slot_of(i);
-                        let incr = vs.solver_vels_increment[i];
+                        let incr = ctx.increments[i];
                         {
-                            let vels = &mut vs.solver_bodies.vels[i];
+                            let vels = &mut solver_bodies.vels[i];
                             vels.linear += incr.linear;
                             vels.angular += incr.angular;
                         }
@@ -295,13 +296,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         // orientation integrated by the previous substep.
                         #[cfg(feature = "dim3")]
                         if has_gyroscopic {
-                            let gyro = vs.solver_gyro[i];
+                            let gyro = ctx.gyro[i];
                             if gyro.enabled {
                                 // World-space principal axes = body rotation ∘ principal frame.
                                 let principal_axes =
-                                    vs.solver_bodies.poses[i].rotation * gyro.principal_frame;
-                                let angular = vs.solver_bodies.vels[i].angular;
-                                vs.solver_bodies.vels[i].angular = gyroscopic_corrected_angvel(
+                                    solver_bodies.poses[i].rotation * gyro.principal_frame;
+                                let angular = solver_bodies.vels[i].angular;
+                                solver_bodies.vels[i].angular = gyroscopic_corrected_angvel(
                                     angular,
                                     principal_axes,
                                     gyro.principal_inertia,
@@ -317,10 +318,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 // shared counter measurably throttle scalar builds (4x the chunks).
                 sync.complete(stage, done, stage_work);
                 if worker_id == 0 {
-                    let vs = unsafe { &mut *ctx.velocity_solver };
-                    let incr = core::mem::take(&mut vs.generic_solver_vels_increment);
-                    vs.generic_solver_vels += &incr;
-                    vs.generic_solver_vels_increment = incr;
+                    unsafe { *ctx.generic_vels += &*ctx.generic_increments; }
                     sync.complete(stage, 1, stage_work);
                 }
                 stage = sync.sync(stage, stage_work);
@@ -338,7 +336,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 let stage_work = fem_bodies.len();
                 let mut done = 0;
                 while let Some(claimed) = sync.claim(stage, &fem_bodies, 1, worker_id) {
-                    let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                    let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
                     let claimed_len = claimed.len();
                     for index in claimed {
                         // SAFETY: one worker per claimed index; a body writes only its own
@@ -359,7 +357,6 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
              * Worker 0 also updates the generic joint and generic contact constraints.
              */
             {
-                let multibodies = unsafe { &*ctx.multibodies };
                 // NOTE: when warm-starting is enabled (the common case), the contact
                 //       constraint updates are fused into the warmstart stage below so
                 //       each constraint is only swept once per substep.
@@ -377,20 +374,16 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     stage_batch(update_domain.end - update_domain.start, sync.num_workers),
                     worker_id,
                 ) {
-                    let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
+                    let solver_bodies = &ctx.solver_bodies;
                     let claimed_len = claimed.len();
                     for idx in claimed {
                         if idx >= group_chunks_len + num_joint_chunks {
                             // SAFETY: each builder is claimed by exactly one worker per
                             // stage and only writes itself (substep-0 GS recording) and
                             // its own constraint rows.
-                            let joints = unsafe { &mut *ctx.joint_constraints };
-                            let builder = unsafe {
-                                &mut *joints.velocity_constraints_builder.as_mut_ptr().add(
-                                    joint_builders.start
-                                        + (idx - group_chunks_len - num_joint_chunks),
-                                )
-                            };
+                            let i = joint_builders.start + idx - group_chunks_len - num_joint_chunks;
+                            let builder = &mut unsafe { ctx.scalar_builders.range_mut(i..i+1) }[0];
+                            let rows = unsafe {ctx.scalar_rows.range_mut(builder.rows.clone())};
                             let warmstart_joints = params
                                 .warmstart_joints
                                 .then_some(params.warmstart_coefficient);
@@ -399,20 +392,16 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                 substep_id,
                                 warmstart_joints,
                                 solver_bodies,
-                                &mut joints.velocity_constraints,
+                                rows,
                             );
                             continue;
                         }
                         if idx >= group_chunks_len {
                             // SIMD joint chunk of this group.
                             // SAFETY: same as the scalar builders.
-                            let joints = unsafe { &mut *ctx.joint_constraints };
-                            let builder = unsafe {
-                                &mut *joints
-                                    .simd_velocity_constraints_builder
-                                    .as_mut_ptr()
-                                    .add(group.joint_chunks.start + (idx - group_chunks_len))
-                            };
+                            let i = group.joint_chunks.start + idx - group_chunks_len;
+                            let builder = &mut unsafe {ctx.wide_builders.range_mut(i..i+1)}[0];
+                            let rows = unsafe {ctx.wide_rows.range_mut(builder.rows.clone())};
                             let warmstart_joints = params
                                 .warmstart_joints
                                 .then_some(params.warmstart_coefficient);
@@ -421,7 +410,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                 substep_id,
                                 warmstart_joints,
                                 solver_bodies,
-                                &mut joints.simd_velocity_constraints,
+                                rows,
                             );
                             continue;
                         }
@@ -430,13 +419,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                            builder.update(params, solved_dt, solver_bodies, multibodies, unsafe {
+                            builder.update(params, solved_dt, solver_bodies, unsafe { &*ctx.multibodies }, unsafe {
                                 &mut *ctx.twist_constraints.add(chunk_id)
                             });
                         }
                         if !ctx.use_twist {
                             let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
-                            builder.update(params, solved_dt, solver_bodies, multibodies, unsafe {
+                            builder.update(params, solved_dt, solver_bodies, unsafe { &*ctx.multibodies }, unsafe {
                                 &mut *ctx.coulomb_constraints.add(chunk_id)
                             });
                         }
@@ -451,26 +440,21 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     // Generic (multibody) constraints exist only on the
                     // single-group path (multibody scenes never split).
                     if ctx.groups.len() == 1 {
-                        let joints = unsafe { &mut *ctx.joint_constraints };
-                        let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
-                        let JointConstraintsSet {
-                            generic_velocity_constraints_builder,
-                            generic_jacobians,
-                            generic_velocity_constraints,
-                            ..
-                        } = joints;
-                        for builder in generic_velocity_constraints_builder.iter_mut() {
+                        let solver_bodies = &ctx.solver_bodies;
+                        let generic_jacobians = unsafe { &mut *ctx.joint_jacobians };
+                        let generic_velocity_constraints = unsafe {ctx.generic_joints.range_mut(0..ctx.generic_joints.len())};
+                        for builder in ctx.generic_joint_builders {
                             match builder {
                                 GenericJointConstraintBuilder::External(b) => b.update(
                                     params,
-                                    multibodies,
+                                    unsafe { &*ctx.multibodies },
                                     solver_bodies,
                                     generic_jacobians,
                                     generic_velocity_constraints,
                                 ),
                                 GenericJointConstraintBuilder::Internal(b) => b.update(
                                     params,
-                                    multibodies,
+                                    unsafe { &*ctx.multibodies },
                                     generic_jacobians,
                                     generic_velocity_constraints,
                                 ),
@@ -479,18 +463,16 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         }
 
                         if !fused_contact_update {
-                            let contacts = unsafe { &mut *ctx.contact_constraints };
-                            let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
-                            for (builder, constraint) in contacts
-                                .generic_velocity_constraints_builder
+                            let solver_bodies = &ctx.solver_bodies;
+                            for (builder, constraint) in ctx.generic_contact_builders
                                 .iter()
-                                .zip(contacts.generic_velocity_constraints.iter_mut())
+                                .zip(unsafe {ctx.generic_contacts.range_mut(0..ctx.generic_contacts.len())})
                             {
                                 builder.update(
                                     params,
                                     solved_dt,
                                     solver_bodies,
-                                    multibodies,
+                                    unsafe { &*ctx.multibodies },
                                     constraint,
                                 );
                             }
@@ -506,7 +488,6 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
              * same color write disjoint solver bodies).
              */
             if params.warmstart_coefficient != 0.0 {
-                let multibodies = unsafe { &*ctx.multibodies };
                 for (_, color) in &ctx.color_ranges[group.colors.clone()] {
                     let mut done = 0;
                     while let Some(claimed) = sync.claim(
@@ -518,7 +499,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         let claimed_len = claimed.len();
                         for chunk_id in claimed {
                             let solver_bodies =
-                                unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                                &mut unsafe { ctx.solver_bodies.claimed() };
                             // Fused per-substep constraint update + warmstart: one sweep
                             // over the constraint memory instead of two.
                             #[cfg(feature = "dim3")]
@@ -530,7 +511,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                     params,
                                     solved_dt,
                                     solver_bodies,
-                                    multibodies,
+                                    unsafe { &*ctx.multibodies },
                                     constraint,
                                 );
                                 constraint.warmstart(solver_bodies);
@@ -543,7 +524,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                     params,
                                     solved_dt,
                                     solver_bodies,
-                                    multibodies,
+                                    unsafe { &*ctx.multibodies },
                                     constraint,
                                 );
                                 constraint.warmstart(solver_bodies);
@@ -561,7 +542,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 // (fused update + warmstart, like the colored chunks above).
                 if worker_id == 0 {
                     for chunk_id in group.overflow.clone() {
-                        let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                        let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
@@ -570,7 +551,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                 params,
                                 solved_dt,
                                 solver_bodies,
-                                multibodies,
+                                unsafe { &*ctx.multibodies },
                                 constraint,
                             );
                             constraint.warmstart(solver_bodies);
@@ -582,25 +563,22 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                                 params,
                                 solved_dt,
                                 solver_bodies,
-                                multibodies,
+                                unsafe { &*ctx.multibodies },
                                 constraint,
                             );
                             constraint.warmstart(solver_bodies);
                         }
                     }
 
-                    let contacts = unsafe { &mut *ctx.contact_constraints };
-                    let vs = unsafe { &mut *ctx.velocity_solver };
-                    for (builder, c) in contacts
-                        .generic_velocity_constraints_builder
+                    for (builder, c) in ctx.generic_contact_builders
                         .iter()
-                        .zip(contacts.generic_velocity_constraints.iter_mut())
+                        .zip(unsafe {ctx.generic_contacts.range_mut(0..ctx.generic_contacts.len())})
                     {
-                        builder.update(params, solved_dt, &vs.solver_bodies, multibodies, c);
+                        builder.update(params, solved_dt, &ctx.solver_bodies, unsafe {&*ctx.multibodies}, c);
                         c.warmstart(
-                            &contacts.generic_jacobians,
-                            &mut vs.solver_bodies,
-                            &mut vs.generic_solver_vels,
+                            ctx.contact_jacobians,
+                            &mut unsafe {ctx.solver_bodies.claimed()},
+                            unsafe {&mut *ctx.generic_vels},
                         );
                     }
                     sync.complete(stage, 1, 1);
@@ -631,7 +609,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         pgs_iter == 0,
                         soft_warmstart,
                         params,
-                        solved_dt,
+                        None,
                     )
                 };
             }
@@ -652,19 +630,19 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
 
                 let mut done = 0;
                 while let Some(claimed) = sync.claim(stage, &group_slots, BODY_BATCH, worker_id) {
-                    let vs = unsafe { &mut *ctx.velocity_solver };
+                    let mut solver_bodies = unsafe { ctx.solver_bodies.claimed() };
                     let claimed_len = claimed.len();
                     for i in claimed {
                         let i = slot_of(i);
                         {
-                            let vel = &mut vs.solver_bodies.vels[i];
+                            let vel = &mut solver_bodies.vels[i];
                             if max_lin != Real::MAX {
                                 let n = vel.linear.length();
                                 if n > max_lin {
                                     vel.linear *= max_lin / n;
                                 }
                             }
-                            if vs.solver_bodies.flags[i] & SOLVER_BODY_ALLOW_FAST_ROTATION == 0 {
+                            if solver_bodies.flags[i] & SOLVER_BODY_ALLOW_FAST_ROTATION == 0 {
                                 #[cfg(feature = "dim2")]
                                 if vel.angular.abs() > max_ang {
                                     vel.angular = vel.angular.signum() * max_ang;
@@ -679,8 +657,8 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                             }
                         }
 
-                        let vels = vs.solver_bodies.vels[i];
-                        let pose = &mut vs.solver_bodies.poses[i];
+                        let vels = solver_bodies.vels[i];
+                        let pose = &mut solver_bodies.poses[i];
                         let new_vels = RigidBodyVelocity {
                             linvel: vels.linear,
                             angvel: vels.angular,
@@ -698,10 +676,19 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 sync.complete(stage, done, num_group_bodies + 1);
 
                 if worker_id == 0 {
-                    let vs = unsafe { &mut *ctx.velocity_solver };
-                    let bodies = unsafe { &mut *ctx.bodies };
-                    let multibodies = unsafe { &mut *ctx.multibodies };
-                    vs.integrate_multibody_positions(params, is_last_substep, bodies, multibodies);
+                    if has_multibodies {
+                        let bodies = unsafe { &mut *ctx.bodies };
+                        let multibodies = unsafe { &mut *ctx.multibodies };
+                        VelocitySolver::integrate_multibody_positions(
+                            ctx.multibody_roots,
+                            unsafe { &*ctx.generic_vels },
+                            unsafe { &mut *ctx.generic_increments },
+                            params,
+                            is_last_substep,
+                            bodies,
+                            multibodies,
+                        );
+                    }
                     sync.complete(stage, 1, num_group_bodies + 1);
                 }
                 stage = sync.sync(stage, num_group_bodies + 1);
@@ -722,7 +709,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         stab_iter == 0,
                         None,
                         params,
-                        solved_dt + params.dt,
+                        (stab_iter == 0).then_some(solved_dt + params.dt),
                     )
                 };
             }
@@ -745,7 +732,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     let claimed_len = claimed.len();
                     for chunk_id in claimed {
                         // SAFETY: constraints of a same color touch pairwise-disjoint bodies.
-                        let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                        let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
@@ -772,7 +759,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             // Overflow + generic (multibody) contacts, exclusively on worker 0.
             if worker_id == 0 {
                 for chunk_id in group.overflow.clone() {
-                    let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                    let solver_bodies = &mut unsafe { ctx.solver_bodies.claimed() };
                     #[cfg(feature = "dim3")]
                     if ctx.use_twist {
                         let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
@@ -792,18 +779,15 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
 
                 // Generic constraints exist only on the single-group path.
                 if ctx.groups.len() == 1 {
-                    let contacts = unsafe { &mut *ctx.contact_constraints };
-                    let vs = unsafe { &mut *ctx.velocity_solver };
-                    for (builder, c) in contacts
-                        .generic_velocity_constraints_builder
+                    for (builder, c) in ctx.generic_contact_builders
                         .iter()
-                        .zip(contacts.generic_velocity_constraints.iter_mut())
+                        .zip(unsafe {ctx.generic_contacts.range_mut(0..ctx.generic_contacts.len())})
                     {
                         builder.apply_restitution(
                             c,
-                            &contacts.generic_jacobians,
-                            &mut vs.solver_bodies,
-                            &mut vs.generic_solver_vels,
+                            ctx.contact_jacobians,
+                            &mut unsafe {ctx.solver_bodies.claimed()},
+                            unsafe {&mut *ctx.generic_vels},
                         );
                     }
                 }
@@ -868,12 +852,24 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         if worker_id == 0 {
             let joints_all: &mut [JointGraphEdge] =
                 unsafe { core::slice::from_raw_parts_mut(ctx.joints, ctx.num_joints) };
-            let joint_constraints = unsafe { &mut *ctx.joint_constraints };
-            joint_constraints.writeback_impulses(joints_all);
-
-            let contacts = unsafe { &mut *ctx.contact_constraints };
-            for c in contacts.generic_velocity_constraints.iter_mut() {
+            for row in unsafe {ctx.generic_joints.range_mut(0..ctx.generic_joints.len())} {
+                row.writeback_impulses(joints_all);
+            }
+            for i in 0..ctx.scalar_builders.len() {
+                for row in unsafe {ctx.scalar_rows.range_mut(ctx.scalar_builders[i].rows.clone())} {
+                    row.writeback_impulses(joints_all);
+                }
+            }
+            for i in 0..ctx.wide_builders.len() {
+                for row in unsafe {ctx.wide_rows.range_mut(ctx.wide_builders[i].rows.clone())} {
+                    row.writeback_impulses(joints_all);
+                }
+            }
+            for c in unsafe {ctx.generic_contacts.range_mut(0..ctx.generic_contacts.len())} {
                 c.writeback_impulses(ctx.store);
+            }
+            unsafe {
+                *ctx.body_entries.get() = (*ctx.bodies).bodies.raw_mut();
             }
             sync.complete(stage, 1, num_chunks + 1);
         }
@@ -881,43 +877,28 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
     }
 
     /*
-     * Stage: write the soft-body impulses back to the soft bodies (parallel over constraints) and
-     * the solved particles back to their bodies (parallel over awake bodies; the virtual claim
-     * range covers the constraints then the bodies); worker 0 also writes back the per-body state.
+     * A claim owns one complete soft body, including the element impulses and particles.
      */
     if has_soft {
-        let soft = unsafe { &*ctx.soft_constraints };
-        let num_constraints = soft.num_element_constraints();
-        let all_units = 0..num_constraints + soft.awake.len();
-        let stage_work = all_units.len() + 1;
+        let soft = &ctx.soft_constraints;
+        let awake = 0..soft.awake.len();
         let mut done = 0;
-        while let Some(claimed) = sync.claim(
-            stage,
-            &all_units,
-            stage_batch(all_units.end, sync.num_workers),
-            worker_id,
-        ) {
-            let claimed_len = claimed.len();
-            let constraints = claimed.start.min(num_constraints)..claimed.end.min(num_constraints);
-            let awake = claimed.start.max(num_constraints) - num_constraints
-                ..claimed.end.max(num_constraints) - num_constraints;
-            // SAFETY: each constraint is claimed by exactly one worker and writes its own element; each
-            // awake body likewise writes its own particles.
-            unsafe {
-                soft.writeback_constraints(constraints, ctx.base_params.dt);
-                let vs = &*ctx.velocity_solver;
-                for ai in awake {
-                    soft.writeback_particles(ai, &vs.solver_bodies, ctx.base_params.dt);
+        while let Some(claimed) = sync.claim(stage, &awake, 1, worker_id) {
+            done += claimed.len();
+            for ai in claimed {
+                unsafe {
+                    soft.writeback_constraints(ai, ctx.base_params.dt);
+                    soft.writeback_particles(ai, &ctx.solver_bodies, ctx.base_params.dt);
                 }
             }
-            done += claimed_len;
         }
-        sync.complete(stage, done, stage_work);
+        sync.complete(stage, done, awake.len());
+        stage = sync.sync(stage, awake.len());
         if worker_id == 0 {
             soft.writeback_bodies();
-            sync.complete(stage, 1, stage_work);
+            sync.complete(stage, 1, 1);
         }
-        stage = sync.sync(stage, stage_work);
+        stage = sync.sync(stage, 1);
     }
 
     /*
@@ -954,18 +935,17 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             let claimed_len = claimed.len();
             for i in claimed {
                 let handle = ctx.island_bodies[i];
-                if ctx.has_multibodies {
+                if has_multibodies {
                     let multibodies = unsafe { &*ctx.multibodies };
                     if multibodies.rigid_body_link(handle).is_some() {
                         continue;
                     }
                 }
 
-                let bodies = unsafe { &mut *ctx.bodies };
-                let rb = bodies.index_mut_internal(handle);
-                let vs = unsafe { &*ctx.velocity_solver };
-                let solver_vels = &vs.solver_bodies.vels[rb.ids.active_set_id as usize];
-                let solver_poses = &vs.solver_bodies.poses[rb.ids.active_set_id as usize];
+                let body_entries = unsafe { &*ctx.body_entries.get() };
+                let rb = unsafe { body_entries.get_mut(handle.0) };
+                let solver_vels = &ctx.solver_bodies.vels[rb.ids.active_set_id as usize];
+                let solver_poses = &ctx.solver_bodies.poses[rb.ids.active_set_id as usize];
 
                 let mut new_vels = RigidBodyVelocity {
                     linvel: solver_vels.linear,
@@ -1021,15 +1001,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         // (link lookups) while the block below takes it mutably.
         stage = sync.sync(stage, all_island_bodies.end);
 
-        if worker_id == 0 && ctx.has_multibodies {
-            let vs = unsafe { &mut *ctx.velocity_solver };
+        if worker_id == 0 && has_multibodies {
             let multibodies = unsafe { &mut *ctx.multibodies };
-            for link in &vs.multibody_roots {
+            for link in ctx.multibody_roots {
                 let multibody = multibodies
                     .get_multibody_mut_internal(link.multibody)
                     .unwrap();
-                let solver_vels = vs
-                    .generic_solver_vels
+                let solver_vels = unsafe {&*ctx.generic_vels}
                     .rows(multibody.solver_id as usize, multibody.ndofs());
                 multibody.velocities.copy_from(&solver_vels);
             }
@@ -1037,5 +1015,105 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         // No sync after the multibody-velocity writeback: nothing follows, and
         // the caller's scope join is the final synchronization point.
         let _ = stage;
+    }
+}
+
+// The f32 SSE replay records the solver's canonical contact order and FP operations.
+#[cfg(all(
+    test,
+    feature = "dim3",
+    feature = "f32",
+    target_arch = "x86_64",
+    not(any(
+        feature = "block-solver",
+        feature = "simd8",
+        feature = "enhanced-determinism",
+        target_feature = "fma"
+    ))
+))]
+#[test]
+fn sliding_stack_stabilization() {
+    use crate::prelude::*;
+    use alloc::vec::Vec;
+
+    for model in [FrictionModel::Simplified, FrictionModel::Coulomb] {
+        let mut fingerprints = Vec::new();
+        for z in [0, 1, 2, 4] {
+            let mut world = PhysicsWorld::new();
+            world.integration_parameters.friction_model = model;
+            world.integration_parameters.num_solver_iterations = 3;
+            world
+                .integration_parameters
+                .num_internal_stabilization_iterations = z;
+            // The ground contacts fill a parallel color. A single top box
+            // adds a conflicting pair in the worker-0 tail.
+            world.insert_collider(ColliderBuilder::cuboid(512.0, 0.5, 2.0), None);
+            for i in 0..129 {
+                let pos = if i == 128 {
+                    Vector::new(0.1, 1.95, 0.0)
+                } else {
+                    Vector::new(i as f32 * 3.0, 0.98, 0.0)
+                };
+                let rb = world.insert_body(
+                    RigidBodyBuilder::dynamic()
+                        .translation(pos)
+                        .linvel(Vector::new(0.75, -0.4, 0.1))
+                        .angvel(Vector::new(0.2, 0.4, -0.3)),
+                );
+                world.insert_collider(ColliderBuilder::cuboid(0.5, 0.5, 0.5), Some(rb));
+            }
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut record =
+                |v: f32| hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
+            for _ in 0..2 {
+                world.step();
+                for (_, rb) in world.bodies.iter() {
+                    for x in rb
+                        .translation()
+                        .to_array()
+                        .into_iter()
+                        .chain(rb.rotation().to_array())
+                        .chain(rb.linvel().to_array())
+                        .chain(rb.angvel().to_array())
+                    {
+                        record(x);
+                    }
+                }
+                let mut pairs: Vec<_> = world.narrow_phase.contact_pairs().collect();
+                pairs.sort_by_key(|p| (p.collider1.into_raw_parts(), p.collider2.into_raw_parts()));
+                assert_eq!(pairs.len(), 129);
+                for pair in pairs {
+                    for manifold in pair.solver_manifolds() {
+                        for pt in &manifold.points {
+                            let d = &pt.data;
+                            for x in [d.impulse, d.warmstart_impulse, d.warmstart_twist_impulse]
+                                .into_iter()
+                                .chain(d.tangent_impulse.iter().copied())
+                                .chain(d.warmstart_tangent_impulse.iter().copied())
+                                .chain(d.warmstart_tangent_world.to_array())
+                            {
+                                record(x);
+                            }
+                        }
+                    }
+                }
+            }
+            fingerprints.push(hash);
+        }
+        let expected = match model {
+            FrictionModel::Simplified => [
+                5749290036996658376,
+                14170594004392073662,
+                10434942951641606807,
+                18421851514153909798,
+            ],
+            FrictionModel::Coulomb => [
+                14417626028479161268,
+                17346031781961039744,
+                17420870448926357176,
+                14197062484237617717,
+            ],
+        };
+        assert_eq!(fingerprints, expected, "{model:?}");
     }
 }

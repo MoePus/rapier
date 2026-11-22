@@ -29,6 +29,7 @@ pub(crate) struct AwakeSoftBody {
     /// No particle is a solver DOF this step (every one pinned, or the free ones asleep): the
     /// body only lends its surface to the contact constraints holding the awake bodies touching it.
     pub frozen: bool,
+    pub element_rows: Range<usize>,
     /// Solver-body slot of each particle: `slots[slot_start..slot_start + num_particles]` (the
     /// particles' slots are contiguous, laid out group-major after the rigid bodies').
     pub slot_start: usize,
@@ -154,6 +155,7 @@ pub(crate) struct SoftClusterRecord {
 #[derive(Default)]
 pub(crate) struct SoftConstraintsSet {
     pub awake: Vec<AwakeSoftBody>,
+    element_rows: Vec<usize>,
     pub slots: Vec<u32>,
     pub scalar_constraints: Vec<SoftScalarConstraint>,
     pub elastic_constraints: Vec<SoftElasticConstraint>,
@@ -207,11 +209,84 @@ impl SoftConstraintsSet {
         Self::default()
     }
 
-    /// Whether the step has any soft-body work at all.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.awake.is_empty()
+    /// Index the assembled element rows by awake body before launching the solver.
+    pub fn prepare_solver(&mut self) -> SoftSolver<'_> {
+        self.element_rows.resize(self.scalar_constraints.len() + self.elastic_constraints.len(), 0);
+        for body in self.scalar_constraints.iter().map(|c| c.soft_body)
+            .chain(self.elastic_constraints.iter().map(|c| c.soft_body)) {
+            self.awake[body as usize].element_rows.end += 1;
+        }
+        let mut cursor = 0;
+        for awake in &mut self.awake {
+            cursor += awake.element_rows.end;
+            awake.element_rows = cursor..cursor;
+        }
+        for (row, body) in (0..self.element_rows.len()).rev().zip(self.elastic_constraints.iter().rev().map(|c| c.soft_body).chain(self.scalar_constraints.iter().rev().map(|c| c.soft_body))) {
+            let start = &mut self.awake[body as usize].element_rows.start;
+            *start -= 1;
+            self.element_rows[*start] = row;
+        }
+        SoftSolver {
+            awake: Slots::new(&mut self.awake),
+            slots: &self.slots,
+            scalar_constraints: Slots::new(&mut self.scalar_constraints),
+            elastic_constraints: Slots::new(&mut self.elastic_constraints),
+            strained: Slots::new(&mut self.strained),
+            color_ranges: &self.color_ranges,
+            shape_constraints: Slots::new(&mut self.shape_constraints),
+            volume_constraints: Slots::new(&mut self.volume_constraints),
+            volume_grads: Slots::new(&mut self.volume_grads),
+            overlap_constraints: Slots::new(&mut self.overlap_constraints),
+            overlap_grads: &self.overlap_grads,
+            overlap_warm_impulses: &self.overlap_warm_impulses,
+            contacts: Slots::new(&mut self.contacts),
+            fem_responses: Slots::new(&mut self.fem_responses),
+            overlap_fem_sides: Slots::new(&mut self.overlap_fem_sides),
+            attachments: Slots::new(&mut self.attachments),
+            clusters: Slots::new(&mut self.clusters),
+            contact_chunk_constraints: &self.contact_chunk_constraints,
+            contact_chunks: &self.contact_chunks,
+            contact_colors: &self.contact_colors,
+            groups: &self.groups,
+            element_rows: &self.element_rows,
+        }
     }
+}
+
+use crate::dynamics::solver::solver_body::Slots;
+
+pub(crate) struct SoftSolver<'a> {
+    pub awake: Slots<'a, AwakeSoftBody>,
+    pub slots: &'a [u32],
+    pub scalar_constraints: Slots<'a, SoftScalarConstraint>,
+    pub elastic_constraints: Slots<'a, SoftElasticConstraint>,
+    pub strained: Slots<'a, bool>,
+    pub color_ranges: &'a [SoftColorRange],
+    pub shape_constraints: Slots<'a, SoftShapeConstraint>,
+    pub volume_constraints: Slots<'a, SoftVolumeConstraint>,
+    pub volume_grads: Slots<'a, Vector>,
+    pub overlap_constraints: Slots<'a, SoftOverlapConstraint>,
+    pub overlap_grads: &'a [(u32, Real, Vector, Vector)],
+    pub overlap_warm_impulses: &'a [Vector],
+    pub contacts: Slots<'a, SoftContact>,
+    pub fem_responses: Slots<'a, Vector>,
+    pub overlap_fem_sides: Slots<'a, FemOverlapSide>,
+    pub attachments: Slots<'a, super::soft_attachment::SoftAttachmentConstraint>,
+    pub clusters: Slots<'a, SoftClusterRecord>,
+    pub contact_chunk_constraints: &'a [u32],
+    pub contact_chunks: &'a [Range<usize>],
+    pub contact_colors: &'a [Range<usize>],
+    pub groups: &'a [SoftGroupLayout],
+    pub element_rows: &'a [usize],
+}
+
+impl SoftSolver<'_> {
+    /// The returned descriptors may only address records owned by this worker's claims.
+    pub unsafe fn claimed(&self) -> SoftSolver<'_> {
+        unsafe {core::ptr::read(self)}
+    }
+
+    pub fn is_empty(&self) -> bool { self.awake.len() == 0 }
 
     /// Whether the given group has soft-body work needing the per-pass prepare stage
     /// (shape matching, volume pieces, deformation damping).

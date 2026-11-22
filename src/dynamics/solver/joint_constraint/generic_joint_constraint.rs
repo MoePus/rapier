@@ -2,7 +2,7 @@ use super::LinkOrBodyRef;
 use crate::dynamics::solver::joint_constraint::joint_velocity_constraint::WritebackId;
 use crate::dynamics::solver::joint_constraint::{JointConstraintHelper, JointSolverBody};
 use crate::dynamics::solver::solver_body::SolverBodies;
-use crate::dynamics::{GenericJoint, IntegrationParameters, JointGraphEdge, JointIndex};
+use crate::dynamics::{GenericJoint, IntegrationParameters, JointAxesMask, JointGraphEdge, JointIndex};
 use crate::math::{DIM, DVector, Real, SPATIAL_DIM};
 use na::{DVectorView, DVectorViewMut};
 use parry::math::Pose;
@@ -77,8 +77,7 @@ impl GenericJointConstraint {
     ) -> usize {
         let mut len = 0;
         let locked_axes = joint.locked_axes.bits();
-        let motor_axes = joint.motor_axes.bits();
-        let limit_axes = joint.limit_axes.bits();
+        let (motor_axes, limit_axes, coupled_axes) = super::joint_row_axes(joint);
 
         let builder = JointConstraintHelper::<Real>::new(
             frame1,
@@ -88,9 +87,19 @@ impl GenericJointConstraint {
             locked_axes,
         );
 
+        let coupled_row = |row: super::JointConstraint<Real, 1>, jacobians: &mut DVector, j_id: &mut usize| {
+            let mut c = builder.lock_jacobians_generic(jacobians, j_id, joint_id, body1, body2, mb1, mb2,
+                row.writeback_id, row.lin_jac, row.ang_jac1, row.ang_jac2);
+            c.impulse_bounds = row.impulse_bounds;
+            c.rhs = row.rhs;
+            c.rhs_wo_bias = row.rhs_wo_bias;
+            c.cfm_coeff = row.cfm_coeff;
+            c.cfm_gain = row.cfm_gain;
+            c
+        };
         let start = len;
         for i in DIM..SPATIAL_DIM {
-            if motor_axes & (1 << i) != 0 {
+            if (motor_axes & !coupled_axes) & (1 << i) != 0 {
                 out[len] = builder.motor_angular_generic(
                     jacobians,
                     j_id,
@@ -107,7 +116,7 @@ impl GenericJointConstraint {
             }
         }
         for i in 0..DIM {
-            if motor_axes & (1 << i) != 0 {
+            if (motor_axes & !coupled_axes) & (1 << i) != 0 {
                 out[len] = builder.motor_linear_generic(
                     jacobians,
                     j_id,
@@ -123,6 +132,20 @@ impl GenericJointConstraint {
                 );
                 len += 1;
             }
+        }
+        let coupled_motor = motor_axes & coupled_axes;
+        if coupled_motor != 0 {
+            let axis = coupled_motor.trailing_zeros() as usize;
+            let group_limits = limit_axes & coupled_axes & JointAxesMask::LIN_AXES.bits();
+            let limits = (group_limits != 0).then(|| {
+                let limit = &joint.limits[group_limits.trailing_zeros() as usize];
+                [limit.min, limit.max]
+            });
+            let row = builder.motor_linear_coupled(params, [joint_id], body1, body2, coupled_axes,
+                &joint.motors[axis].motor_params(params.dt),
+                limits, WritebackId::Motor(axis));
+            out[len] = coupled_row(row, jacobians, j_id);
+            len += 1;
         }
         JointConstraintHelper::finalize_generic_constraints(jacobians, &mut out[start..len]);
 
@@ -165,7 +188,7 @@ impl GenericJointConstraint {
         }
 
         for i in DIM..SPATIAL_DIM {
-            if limit_axes & (1 << i) != 0 {
+            if (limit_axes & !coupled_axes) & (1 << i) != 0 {
                 out[len] = builder.limit_angular_generic(
                     params,
                     jacobians,
@@ -184,7 +207,7 @@ impl GenericJointConstraint {
             }
         }
         for i in 0..DIM {
-            if limit_axes & (1 << i) != 0 {
+            if (limit_axes & !coupled_axes) & (1 << i) != 0 {
                 out[len] = builder.limit_linear_generic(
                     params,
                     jacobians,
@@ -203,6 +226,26 @@ impl GenericJointConstraint {
             }
         }
 
+        let coupled_limits = limit_axes & coupled_axes;
+        #[cfg(feature = "dim3")]
+        if coupled_limits & crate::dynamics::JointAxesMask::ANG_AXES.bits() != 0 {
+            let axis = (coupled_limits & crate::dynamics::JointAxesMask::ANG_AXES.bits()).trailing_zeros() as usize;
+            let limits = &joint.limits[axis];
+            let row = builder.limit_angular_coupled(params, [joint_id], body1, body2, coupled_axes,
+                [limits.min, limits.max], WritebackId::Limit(axis),
+                joint.softness.erp_inv_dt(params.dt), joint.softness.cfm_coeff(params.dt));
+            out[len] = coupled_row(row, jacobians, j_id);
+            len += 1;
+        }
+        if coupled_limits & crate::dynamics::JointAxesMask::LIN_AXES.bits() != 0 {
+            let axis = coupled_limits.trailing_zeros() as usize;
+            let limits = &joint.limits[axis];
+            let row = builder.limit_linear_coupled(params, [joint_id], body1, body2, coupled_axes,
+                [limits.min, limits.max], WritebackId::Limit(axis),
+                joint.softness.erp_inv_dt(params.dt), joint.softness.cfm_coeff(params.dt));
+            out[len] = coupled_row(row, jacobians, j_id);
+            len += 1;
+        }
         JointConstraintHelper::finalize_generic_constraints(jacobians, &mut out[start..len]);
         len
     }

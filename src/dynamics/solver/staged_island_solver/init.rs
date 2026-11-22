@@ -5,9 +5,8 @@ use crate::alloc_prelude::*;
 use core::sync::atomic::Ordering;
 
 use crate::counters::Counters;
-use crate::dynamics::solver::manifold_store::ManifoldStore;
 use crate::dynamics::solver::reset_buffer_reusing;
-use crate::dynamics::solver::solver_contact_graph::{ContactRef, SolverContactGraph};
+use crate::dynamics::solver::solver_contact_graph::ContactRef;
 use crate::dynamics::{
     IntegrationParameters, IslandManager, JointGraphEdge, JointIndex, MultibodyJointSet,
     RigidBodySet, SoftBodySet,
@@ -36,22 +35,13 @@ impl StagedIslandSolver {
         base_params: &IntegrationParameters,
         islands: &IslandManager,
         bodies: &mut RigidBodySet,
-        // The persistent per-color solver contact buckets (+ the
-        // generic list), maintained incrementally by the narrow-phase — consumed
-        // directly; nothing is selected or sorted per step.
-        graph: &SolverContactGraph,
-        store: &ManifoldStore,
         impulse_joints: &mut [JointGraphEdge],
         joint_indices: &[JointIndex],
         joint_assembly_epoch: u32,
         multibodies: &mut MultibodyJointSet,
         soft_bodies: &mut SoftBodySet,
-        // The narrow phase and colliders: read-only, for the soft-body surface contacts.
-        narrow_phase: &crate::geometry::NarrowPhase,
+        narrow_phase: &mut crate::geometry::NarrowPhase,
         colliders: &crate::geometry::ColliderSet,
-        // The narrow-phase's per-body masks of persistent contact solver colors,
-        // used to color the joints in the same color space as the contacts.
-        contact_color_masks: &[u128],
     ) {
         counters.solver.velocity_assembly_time.resume();
         // Substep solve-groups: each group (contiguous constraint-closed awake-body range, keyed
@@ -166,7 +156,7 @@ impl StagedIslandSolver {
             let groups = &self.groups;
             let vs = &mut self.velocity_solver;
             self.soft_constraints.init_solver_bodies(
-                &mut vs.solver_bodies,
+                &mut vs.solver_bodies.view(),
                 &mut vs.solver_vels_increment,
                 gravity,
                 base_params.dt,
@@ -242,11 +232,11 @@ impl StagedIslandSolver {
                     }
                 }
             }
-            let vs = &self.velocity_solver;
+            let vs = &mut self.velocity_solver;
             self.soft_constraints.assemble_clusters(
                 bodies,
                 colliders,
-                &vs.solver_bodies,
+                &vs.solver_bodies.view(),
                 &jointed_proxies,
             );
 
@@ -259,6 +249,8 @@ impl StagedIslandSolver {
         // Avoid spawning more workers than there is work: soft constraints count like element
         // constraints (their chunks are the contact stages' claims), and each FEM body is a
         // factorization and solves of its own (the response stage claims one body per worker).
+        let (graph, store, contact_color_masks) = narrow_phase.solver_contacts();
+        let store = &store;
         let num_two_body = graph.len() - graph.generic().len();
         #[cfg(feature = "fem")]
         let fem_chunks = self.soft_fem.num_active() * 16;
@@ -617,6 +609,9 @@ impl StagedIslandSolver {
          */
         self.sync = StageSync::new(num_workers);
 
+        use crate::dynamics::solver::solver_body::Slots;
+        let vs = &mut self.velocity_solver;
+        let joints = &mut self.joint_constraints;
         let ctx = SharedCtx {
             sync: &self.sync,
             chunk_segments: &self.chunk_segments,
@@ -624,18 +619,29 @@ impl StagedIslandSolver {
             groups: &self.groups,
             color_ranges: &self.color_ranges,
             joint_color_ranges: &self.joint_color_ranges,
-            joint_rows: &self.joint_rows,
-            joint_chunk_rows: &self.joint_chunk_rows,
             island_bodies,
-            has_multibodies: !self.velocity_solver.multibody_roots.is_empty(),
             base_params,
             store,
             joints: impulse_joints.as_mut_ptr(),
             num_joints: impulse_joints.len(),
-            velocity_solver: &mut self.velocity_solver as *mut _,
-            joint_constraints: &mut self.joint_constraints as *mut _,
-            contact_constraints: set as *mut _,
-            soft_constraints: &mut self.soft_constraints as *mut _,
+            solver_bodies: vs.solver_bodies.view(),
+            increments: Slots::new(&mut vs.solver_vels_increment),
+            #[cfg(feature = "dim3")]
+            gyro: Slots::new(&mut vs.solver_gyro),
+            multibody_roots: &vs.multibody_roots,
+            generic_vels: &mut vs.generic_solver_vels,
+            generic_increments: &mut vs.generic_solver_vels_increment,
+            scalar_builders: Slots::new(&mut joints.velocity_constraints_builder),
+            wide_builders: Slots::new(&mut joints.simd_velocity_constraints_builder),
+            scalar_rows: Slots::new(&mut joints.velocity_constraints),
+            wide_rows: Slots::new(&mut joints.simd_velocity_constraints),
+            generic_joint_builders: &joints.generic_velocity_constraints_builder,
+            generic_joints: Slots::new(&mut joints.generic_velocity_constraints),
+            joint_jacobians: &mut joints.generic_jacobians,
+            generic_contact_builders: &set.generic_velocity_constraints_builder,
+            generic_contacts: Slots::new(&mut set.generic_velocity_constraints),
+            contact_jacobians: &set.generic_jacobians,
+            soft_constraints: self.soft_constraints.prepare_solver(),
             #[cfg(feature = "fem")]
             soft_fem: &self.soft_fem as *const _,
             coulomb_builders: set.simd_velocity_coulomb_constraints_builder.as_mut_ptr(),
@@ -646,6 +652,7 @@ impl StagedIslandSolver {
             twist_constraints: set.simd_velocity_twist_constraints.as_mut_ptr(),
             use_twist,
             bodies: bodies as *mut _,
+            body_entries: core::cell::UnsafeCell::new(crate::data::arena::RawArena::empty()),
             multibodies: multibodies as *mut _,
             #[cfg(feature = "dim3")]
             any_gyroscopic: &self.any_gyroscopic as *const _,

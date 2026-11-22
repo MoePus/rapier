@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/JointRowVelocityFold.lean sha256:e2f16fdf469b31367c5613d5e60a126992db73111c844a0d72799ef5a481ba11
 use crate::dynamics::solver::joint_constraint::joint_velocity_constraint::{
     JointConstraint, WritebackId,
 };
@@ -24,7 +25,7 @@ pub struct JointConstraintBuilder {
     /// The limited angular axes' limits, in the form the rows consume. Pre-computed here so
     /// the per-substep row rebuild never calls `sin`/`cos`.
     ang_limits: [AngularLimitParams<Real>; ANG_DIM],
-    constraint_id: usize,
+    pub rows: core::ops::Range<usize>,
     /// The per-dof impulses written back at the end of the previous step, used to
     /// seed the constraint impulses when joint warm-starting is enabled.
     prev_dof_impulses: crate::math::SpatialVector,
@@ -52,7 +53,7 @@ impl JointConstraintBuilder {
                 let limits = &joint.data.limits[crate::math::DIM + ang_axis];
                 AngularLimitParams::new(limits.min, limits.max)
             }),
-            constraint_id: *out_constraint_id,
+            rows: *out_constraint_id..*out_constraint_id,
             prev_dof_impulses: joint.impulses,
         };
         // Since solver body poses are given in center-of-mass space,
@@ -62,8 +63,8 @@ impl JointConstraintBuilder {
         // stripped (the reserved row count must match the stripped lowering).
         super::strip_soft_frame_angular_axes(&mut out_builder.joint, rb1, rb2);
 
-        *out_constraint_id +=
-            crate::dynamics::solver::joint_data_num_constraints(&out_builder.joint);
+        *out_constraint_id += joint_data_num_constraints(&out_builder.joint);
+        out_builder.rows.end = *out_constraint_id;
     }
 
     /// Updates the warm-start seeds (the impulses written back at the end of
@@ -79,13 +80,13 @@ impl JointConstraintBuilder {
     }
 
     pub fn update(
-        &self,
+        &mut self,
         params: &IntegrationParameters,
         substep_id: usize,
         // `Some(warmstart_coefficient)` when joint warm-starting is enabled.
         warmstart: Option<Real>,
         bodies: &SolverBodies,
-        out: &mut [JointConstraint<Real, 1>],
+        out_rows: &mut [JointConstraint<Real, 1>],
     ) {
         // NOTE: right now, the "update", is basically reconstructing all the
         //       constraints. Could we make this more incremental?
@@ -110,7 +111,6 @@ impl JointConstraintBuilder {
             solver_vel: [self.body2],
         };
 
-        let out_rows = &mut out[self.constraint_id..];
 
         // When warm-starting, keep the impulses accumulated by the previous substep
         // across the row rebuild (the row layout only depends on the static joint
@@ -118,7 +118,7 @@ impl JointConstraintBuilder {
         const MAX_ROWS: usize = 4 * SPATIAL_DIM;
         let mut prev_impulses = [0.0; MAX_ROWS];
         if warmstart.is_some() && substep_id > 0 {
-            let count = joint_data_num_constraints(&self.joint).min(MAX_ROWS);
+            let count = out_rows.len();
             for (prev, row) in prev_impulses[..count].iter_mut().zip(out_rows.iter()) {
                 *prev = row.impulse;
             }
@@ -135,6 +135,7 @@ impl JointConstraintBuilder {
             &self.ang_limits,
             out_rows,
         );
+        assert_eq!(len, out_rows.len());
 
         if let Some(coeff) = warmstart {
             if substep_id == 0 {
@@ -196,7 +197,7 @@ pub struct JointConstraintBuilderSimd {
     /// per-substep row rebuild never calls `sin`/`cos`.
     ang_limits: [AngularLimitParams<SimdReal>; ANG_DIM],
     softness: SpringCoefficients<SimdReal>,
-    constraint_id: usize,
+    pub rows: core::ops::Range<usize>,
     /// Per-dof impulses written back at the end of the previous step (one SIMD lane
     /// per joint), used to seed the constraint impulses when joint warm-starting is
     /// enabled. Only the locked axes are relevant for the SIMD builder.
@@ -313,7 +314,7 @@ impl JointConstraintBuilderSimd {
                 natural_frequency: array![|ii| joint[ii].data.softness.natural_frequency].into(),
                 damping_ratio: array![|ii| joint[ii].data.softness.damping_ratio].into(),
             },
-            constraint_id: *out_constraint_id,
+            rows: *out_constraint_id..*out_constraint_id,
             prev_dof_impulses: core::array::from_fn(|axis| {
                 array![|ii| joint[ii].impulses[axis]].into()
             }),
@@ -331,6 +332,7 @@ impl JointConstraintBuilderSimd {
         };
 
         *out_constraint_id += joint_num_constraints(joint[0]);
+        out_builder.rows.end = *out_constraint_id;
     }
 
     /// Updates the warm-start seeds (the impulses written back at the end of
@@ -362,7 +364,7 @@ impl JointConstraintBuilderSimd {
         // `Some(warmstart_coefficient)` when joint warm-starting is enabled.
         warmstart: Option<Real>,
         bodies: &SolverBodies,
-        out: &mut [JointConstraint<SimdReal, SIMD_WIDTH>],
+        out_rows: &mut [JointConstraint<SimdReal, SIMD_WIDTH>],
     ) {
         // NOTE: right now, the "update", is basically reconstructing all the
         //       constraints. Could we make this more incremental?
@@ -416,7 +418,6 @@ impl JointConstraintBuilderSimd {
             };
         }
 
-        let out_rows = &mut out[self.constraint_id..];
 
         // The (2D) angular motor row's wide parameters, from the gathered
         // per-lane motor data (`MotorModel::combine_coefficients` +
@@ -457,9 +458,7 @@ impl JointConstraintBuilderSimd {
         const MAX_WIDE_ROWS: usize = SPATIAL_DIM + 1;
         let mut prev_impulses = [SimdReal::splat(0.0); MAX_WIDE_ROWS];
         if warmstart.is_some() && substep_id > 0 {
-            let count = ((self.locked_axes | self.limit_axes).count_ones() as usize
-                + ang_motor_params.is_some() as usize)
-                .min(MAX_WIDE_ROWS);
+            let count = out_rows.len();
             for (prev, row) in prev_impulses[..count].iter_mut().zip(out_rows.iter()) {
                 *prev = row.impulse;
             }
@@ -480,6 +479,7 @@ impl JointConstraintBuilderSimd {
             ang_motor_params.as_ref(),
             out_rows,
         );
+        assert_eq!(len, out_rows.len());
 
         if let Some(coeff) = warmstart {
             let coeff = SimdReal::splat(coeff);

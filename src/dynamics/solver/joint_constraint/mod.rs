@@ -1,6 +1,6 @@
+pub(crate) use joint_velocity_constraint::JointConstraint;
 pub use joint_velocity_constraint::{JointSolverBody, MotorParameters, WritebackId};
 
-pub use any_joint_constraint::AnyJointConstraintMut;
 pub use generic_joint_constraint::GenericJointConstraint;
 pub(crate) use generic_joint_constraint_builder::GenericJointConstraintBuilder;
 pub use generic_joint_constraint_builder::{
@@ -11,7 +11,6 @@ pub(crate) use joint_constraint_builder::JointConstraintBuilderSimd;
 pub use joint_constraint_helper::{AngularLimitParams, JointConstraintHelper};
 pub use joint_constraints_set::JointConstraintsSet;
 
-mod any_joint_constraint;
 mod generic_joint_constraint;
 mod generic_joint_constraint_builder;
 mod joint_constraint_builder;
@@ -63,4 +62,29 @@ pub(crate) fn strip_soft_frame_angular_axes(
         data.motor_axes &= !ang;
         data.coupled_axes &= !ang;
     }
+}
+
+/// Motor and limit rows are indexed by their writeback axis. A coupled group
+/// stores its parameters on its first active axis. Angular swing motors in 3D
+/// have no velocity row.
+pub(crate) fn joint_row_axes(joint: &crate::dynamics::GenericJoint) -> (u8, u8, u8) {
+    use crate::dynamics::JointAxesMask;
+    let locked = joint.locked_axes.bits();
+    let coupled = joint.coupled_axes.bits() & !locked;
+    let linear = coupled & JointAxesMask::LIN_AXES.bits();
+    let linear = if linear.count_ones() >= 2 { linear } else { 0 };
+    #[cfg(feature = "dim3")]
+    let angular = {
+        let ang = coupled & JointAxesMask::ANG_AXES.bits();
+        if ang.count_ones() == 2 { ang } else { 0 }
+    };
+    #[cfg(feature = "dim2")]
+    let angular = 0;
+    let coupled = linear | angular;
+    let motors = joint.motor_axes.bits() & !locked;
+    let limits = joint.limit_axes.bits() & !locked;
+    let first = |m: u8| m & m.wrapping_neg();
+    let motors = (motors & !coupled) | first(motors & linear);
+    let limits = (limits & !coupled) | first(limits & linear) | first(limits & angular);
+    (motors, limits, coupled)
 }

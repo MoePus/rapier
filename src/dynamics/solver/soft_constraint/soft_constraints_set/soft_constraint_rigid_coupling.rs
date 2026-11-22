@@ -80,6 +80,8 @@ impl SoftConstraintsSet {
         }
     }
 
+}
+impl SoftSolver<'_> {
     /// The gather stage of one pass (worker 0, serial): re-derives each active cluster's rigid
     /// velocity and centroid from its particles' solver state and sets the proxy slot to
     /// `fresh + (slot - ref_vel)`, so the pending external and joint impulses stay.
@@ -148,6 +150,8 @@ impl SoftConstraintsSet {
         !self.groups[group].clusters.is_empty()
     }
 
+}
+impl SoftConstraintsSet {
     pub fn assemble_attachments(
         &mut self,
         island_id: usize,

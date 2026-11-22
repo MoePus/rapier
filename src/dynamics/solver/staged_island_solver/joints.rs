@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/JointRowVelocityFold.lean sha256:e2f16fdf469b31367c5613d5e60a126992db73111c844a0d72799ef5a481ba11
 //! Staged joint assembly: joint coloring in the contacts' color space, SIMD
 //! chunking by row signature, scalar/overflow builders, and the cross-step
 //! joint-assembly persistence cache.
@@ -115,7 +116,6 @@ impl StagedIslandSolver {
                 contact_color_masks,
             );
 
-            self.joint_rows.clear();
             self.joint_color_ranges.clear();
             self.joint_chunk_lanes.clear();
             self.joint_chunk_rows.clear();
@@ -246,7 +246,6 @@ impl StagedIslandSolver {
                 let mut num_wide_rows = 0;
                 for (chunk_id, lanes) in self.joint_chunk_lanes.iter().enumerate() {
                     let joint_refs = array![|ii| &impulse_joints[lanes[ii]].weight];
-                    let row_start = num_wide_rows;
                     JointConstraintBuilderSimd::generate(
                         joint_refs,
                         bodies,
@@ -254,7 +253,6 @@ impl StagedIslandSolver {
                         &mut joints.simd_velocity_constraints_builder[chunk_id],
                         &mut num_wide_rows,
                     );
-                    self.joint_chunk_rows.push(row_start..num_wide_rows);
                 }
                 unsafe {
                     reset_buffer(&mut joints.simd_velocity_constraints, num_wide_rows);
@@ -277,7 +275,6 @@ impl StagedIslandSolver {
                 let overflow_start = num_builders;
                 for joint_i in &scalar_by_group[gi] {
                     let joint = &impulse_joints[*joint_i].weight;
-                    let row_start = num_rows;
                     JointConstraintBuilder::generate(
                         joint,
                         bodies,
@@ -285,7 +282,6 @@ impl StagedIslandSolver {
                         &mut joints.velocity_constraints_builder[num_builders],
                         &mut num_rows,
                     );
-                    self.joint_rows.push(row_start..num_rows);
                     num_builders += 1;
                 }
                 let l = &mut self.staged_group_joint_layout[gi];
@@ -338,7 +334,6 @@ impl StagedIslandSolver {
             contact_color_masks,
         );
 
-        self.joint_rows.clear();
         self.joint_color_ranges.clear();
         self.joint_chunk_lanes.clear();
         self.joint_chunk_rows.clear();
@@ -478,7 +473,6 @@ impl StagedIslandSolver {
         let overflow_start = num_builders;
         for joint_i in &self.joint_overflow_workspace {
             let joint = &impulse_joints[*joint_i].weight;
-            let row_start = num_rows;
             JointConstraintBuilder::generate(
                 joint,
                 bodies,
@@ -486,7 +480,6 @@ impl StagedIslandSolver {
                 &mut joints.velocity_constraints_builder[num_builders],
                 &mut num_rows,
             );
-            self.joint_rows.push(row_start..num_rows);
             num_builders += 1;
         }
         self.joint_overflow_range = overflow_start..num_builders;
@@ -499,7 +492,7 @@ impl StagedIslandSolver {
         self.staged_group_joint_layout.push(GroupJointRanges {
             colors: 0..self.joint_color_ranges.len(),
             chunks: 0..self.joint_chunk_lanes.len(),
-            builders: 0..self.joint_rows.len(),
+            builders: 0..num_builders,
             overflow: self.joint_overflow_range.clone(),
         });
     }

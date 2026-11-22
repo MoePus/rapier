@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/JointRowVelocityFold.lean sha256:e2f16fdf469b31367c5613d5e60a126992db73111c844a0d72799ef5a481ba11
 use crate::dynamics::solver::SolverVel;
 use crate::dynamics::solver::joint_constraint::{AngularLimitParams, JointConstraintHelper};
 use crate::dynamics::{
@@ -6,7 +7,6 @@ use crate::dynamics::{
 use crate::math::{ANG_DIM, DIM, Real, SPATIAL_DIM};
 use crate::utils::{ComponentMul, DotProduct, ScalarType, SimdRealCopy};
 
-use crate::dynamics::solver::solver_body::SolverBodies;
 use crate::math::{SIMD_WIDTH, SimdReal};
 use na::SimdValue;
 use parry::math::Pose;
@@ -94,12 +94,31 @@ pub struct JointConstraint<N: ScalarType, const LANES: usize> {
 }
 
 impl<N: ScalarType, const LANES: usize> JointConstraint<N, LANES> {
-    #[profiling::function]
-    pub fn solve_generic(
-        &mut self,
-        solver_vel1: &mut SolverVel<N>,
-        solver_vel2: &mut SolverVel<N>,
+    pub(super) fn solve_rows(
+        rows: &mut [Self],
+        first: &mut SolverVel<N>,
+        second: &mut SolverVel<N>,
+        unbiased: bool,
+        warmstart: bool,
+        reload: impl Fn(&mut SolverVel<N>, &mut SolverVel<N>),
     ) {
+        for (i, row) in rows.iter_mut().enumerate() {
+            if unbiased {
+                row.remove_bias_from_rhs();
+            }
+            if i != 0 {
+                reload(first, second);
+            }
+            if warmstart {
+                row.apply_impulse(row.impulse, first, second);
+                reload(first, second);
+            }
+            row.solve_generic(first, second);
+        }
+    }
+
+    #[profiling::function]
+    fn solve_generic(&mut self, solver_vel1: &mut SolverVel<N>, solver_vel2: &mut SolverVel<N>) {
         let dlinvel = self.lin_jac.gdot(solver_vel2.linear - solver_vel1.linear);
         let dangvel =
             self.ang_jac2.gdot(solver_vel2.angular) - self.ang_jac1.gdot(solver_vel1.angular);
@@ -110,31 +129,22 @@ impl<N: ScalarType, const LANES: usize> JointConstraint<N, LANES> {
         let delta_impulse = total_impulse - self.impulse;
         self.impulse = total_impulse;
 
-        let lin_impulse = self.lin_jac * delta_impulse;
-        let ii_ang_impulse1 = self.ii_ang_jac1 * delta_impulse;
-        let ii_ang_impulse2 = self.ii_ang_jac2 * delta_impulse;
-
-        solver_vel1.linear += lin_impulse.component_mul(&self.im1);
-        solver_vel1.angular += ii_ang_impulse1;
-        solver_vel2.linear -= lin_impulse.component_mul(&self.im2);
-        solver_vel2.angular -= ii_ang_impulse2;
+        self.apply_impulse(delta_impulse, solver_vel1, solver_vel2);
     }
 
     pub fn remove_bias_from_rhs(&mut self) {
         self.rhs = self.rhs_wo_bias;
     }
 
-    /// Applies the currently-accumulated impulse to the body velocities. Only used when
-    /// `IntegrationParameters::warmstart_joints` is enabled: the constraint's `impulse` was
-    /// kept from the previous substep (or seeded from last step's writeback) by the update.
-    pub fn warmstart_generic(
-        &mut self,
+    fn apply_impulse(
+        &self,
+        impulse: N,
         solver_vel1: &mut SolverVel<N>,
         solver_vel2: &mut SolverVel<N>,
     ) {
-        let lin_impulse = self.lin_jac * self.impulse;
-        let ii_ang_impulse1 = self.ii_ang_jac1 * self.impulse;
-        let ii_ang_impulse2 = self.ii_ang_jac2 * self.impulse;
+        let lin_impulse = self.lin_jac * impulse;
+        let ii_ang_impulse1 = self.ii_ang_jac1 * impulse;
+        let ii_ang_impulse2 = self.ii_ang_jac2 * impulse;
 
         solver_vel1.linear += lin_impulse.component_mul(&self.im1);
         solver_vel1.angular += ii_ang_impulse1;
@@ -159,24 +169,11 @@ impl JointConstraint<Real, 1> {
     ) -> usize {
         let mut len = 0;
         let locked_axes = joint.locked_axes.bits();
-        let motor_axes = joint.motor_axes.bits() & !locked_axes;
-        let limit_axes = joint.limit_axes.bits() & !locked_axes;
-        let coupled_axes = joint.coupled_axes.bits();
+        let (motor_axes, limit_axes, coupled_axes) = super::joint_row_axes(joint);
 
         // Compute per-joint ERP and CFM coefficients
         let erp_inv_dt = joint.softness.erp_inv_dt(params.dt);
         let cfm_coeff = joint.softness.cfm_coeff(params.dt);
-
-        // The has_lin/ang_coupling test is needed to avoid shl overflow later.
-        let has_lin_coupling = (coupled_axes & JointAxesMask::LIN_AXES.bits()) != 0;
-        let first_coupled_lin_axis_id =
-            (coupled_axes & JointAxesMask::LIN_AXES.bits()).trailing_zeros() as usize;
-
-        #[cfg(feature = "dim3")]
-        let has_ang_coupling = (coupled_axes & JointAxesMask::ANG_AXES.bits()) != 0;
-        #[cfg(feature = "dim3")]
-        let first_coupled_ang_axis_id =
-            (coupled_axes & JointAxesMask::ANG_AXES.bits()).trailing_zeros() as usize;
 
         let builder = JointConstraintHelper::<Real>::new(
             frame1,
@@ -222,19 +219,15 @@ impl JointConstraint<Real, 1> {
             }
         }
 
-        if (motor_axes & coupled_axes) & JointAxesMask::ANG_AXES.bits() != 0 {
-            // TODO: coupled angular motor constraint.
-        }
-
-        if (motor_axes & coupled_axes) & JointAxesMask::LIN_AXES.bits() != 0 {
-            let limits = if (limit_axes & (1 << first_coupled_lin_axis_id)) != 0 {
-                Some([
-                    joint.limits[first_coupled_lin_axis_id].min,
-                    joint.limits[first_coupled_lin_axis_id].max,
-                ])
-            } else {
-                None
-            };
+        let coupled_motor = (motor_axes & coupled_axes) & JointAxesMask::LIN_AXES.bits();
+        if coupled_motor != 0 {
+            let axis = coupled_motor.trailing_zeros() as usize;
+            let limits = (limit_axes & (coupled_axes & JointAxesMask::LIN_AXES.bits()) != 0)
+                .then(|| {
+                    let lim_axis = (limit_axes & coupled_axes & JointAxesMask::LIN_AXES.bits())
+                        .trailing_zeros() as usize;
+                    [joint.limits[lim_axis].min, joint.limits[lim_axis].max]
+                });
 
             out[len] = builder.motor_linear_coupled(
                 params,
@@ -242,9 +235,9 @@ impl JointConstraint<Real, 1> {
                 body1,
                 body2,
                 coupled_axes,
-                &joint.motors[first_coupled_lin_axis_id].motor_params(params.dt),
+                &joint.motors[axis].motor_params(params.dt),
                 limits,
-                WritebackId::Motor(first_coupled_lin_axis_id),
+                WritebackId::Motor(axis),
             );
             len += 1;
         }
@@ -316,37 +309,34 @@ impl JointConstraint<Real, 1> {
             }
         }
 
+        let coupled_limits = limit_axes & coupled_axes;
         #[cfg(feature = "dim3")]
-        if has_ang_coupling && (limit_axes & (1 << first_coupled_ang_axis_id)) != 0 {
+        if coupled_limits & JointAxesMask::ANG_AXES.bits() != 0 {
+            let axis = (coupled_limits & JointAxesMask::ANG_AXES.bits()).trailing_zeros() as usize;
             out[len] = builder.limit_angular_coupled(
                 params,
                 [joint_id],
                 body1,
                 body2,
                 coupled_axes,
-                [
-                    joint.limits[first_coupled_ang_axis_id].min,
-                    joint.limits[first_coupled_ang_axis_id].max,
-                ],
-                WritebackId::Limit(first_coupled_ang_axis_id),
+                [joint.limits[axis].min, joint.limits[axis].max],
+                WritebackId::Limit(axis),
                 erp_inv_dt,
                 cfm_coeff,
             );
             len += 1;
         }
 
-        if has_lin_coupling && (limit_axes & (1 << first_coupled_lin_axis_id)) != 0 {
+        if coupled_limits & JointAxesMask::LIN_AXES.bits() != 0 {
+            let axis = (coupled_limits & JointAxesMask::LIN_AXES.bits()).trailing_zeros() as usize;
             out[len] = builder.limit_linear_coupled(
                 params,
                 [joint_id],
                 body1,
                 body2,
                 coupled_axes,
-                [
-                    joint.limits[first_coupled_lin_axis_id].min,
-                    joint.limits[first_coupled_lin_axis_id].max,
-                ],
-                WritebackId::Limit(first_coupled_lin_axis_id),
+                [joint.limits[axis].min, joint.limits[axis].max],
+                WritebackId::Limit(axis),
                 erp_inv_dt,
                 cfm_coeff,
             );
@@ -355,26 +345,6 @@ impl JointConstraint<Real, 1> {
         JointConstraintHelper::finalize_constraints(&mut out[start..len]);
 
         len
-    }
-
-    pub fn solve(&mut self, solver_vels: &mut SolverBodies) {
-        let mut solver_vel1 = solver_vels.get_vel(self.solver_vel1[0]);
-        let mut solver_vel2 = solver_vels.get_vel(self.solver_vel2[0]);
-
-        self.solve_generic(&mut solver_vel1, &mut solver_vel2);
-
-        solver_vels.set_vel(self.solver_vel1[0], solver_vel1);
-        solver_vels.set_vel(self.solver_vel2[0], solver_vel2);
-    }
-
-    pub fn warmstart(&mut self, solver_vels: &mut SolverBodies) {
-        let mut solver_vel1 = solver_vels.get_vel(self.solver_vel1[0]);
-        let mut solver_vel2 = solver_vels.get_vel(self.solver_vel2[0]);
-
-        self.warmstart_generic(&mut solver_vel1, &mut solver_vel2);
-
-        solver_vels.set_vel(self.solver_vel1[0], solver_vel1);
-        solver_vels.set_vel(self.solver_vel2[0], solver_vel2);
     }
 
     pub fn writeback_impulses(&self, joints_all: &mut [JointGraphEdge]) {
@@ -506,26 +476,6 @@ impl JointConstraint<SimdReal, SIMD_WIDTH> {
         len
     }
 
-    pub fn solve(&mut self, solver_vels: &mut SolverBodies) {
-        let mut solver_vel1 = solver_vels.gather_vels(self.solver_vel1);
-        let mut solver_vel2 = solver_vels.gather_vels(self.solver_vel2);
-
-        self.solve_generic(&mut solver_vel1, &mut solver_vel2);
-
-        solver_vels.scatter_vels(self.solver_vel1, solver_vel1);
-        solver_vels.scatter_vels(self.solver_vel2, solver_vel2);
-    }
-
-    pub fn warmstart(&mut self, solver_vels: &mut SolverBodies) {
-        let mut solver_vel1 = solver_vels.gather_vels(self.solver_vel1);
-        let mut solver_vel2 = solver_vels.gather_vels(self.solver_vel2);
-
-        self.warmstart_generic(&mut solver_vel1, &mut solver_vel2);
-
-        solver_vels.scatter_vels(self.solver_vel1, solver_vel1);
-        solver_vels.scatter_vels(self.solver_vel2, solver_vel2);
-    }
-
     pub fn writeback_impulses(&self, joints_all: &mut [JointGraphEdge]) {
         let impulses: [_; SIMD_WIDTH] = self.impulse.into();
 
@@ -539,5 +489,84 @@ impl JointConstraint<SimdReal, SIMD_WIDTH> {
                 WritebackId::Friction(_) => {}
             }
         }
+    }
+}
+
+// The final joint conflicts with the wide color and takes the scalar tail.
+#[cfg(all(
+    test,
+    feature = "dim3",
+    feature = "f32",
+    target_arch = "x86_64",
+    not(any(
+        feature = "simd8",
+        feature = "enhanced-determinism",
+        target_feature = "fma"
+    ))
+))]
+#[test]
+fn anchored_joint_impulses() {
+    use crate::prelude::*;
+
+    for warm in [false, true] {
+        let mut world = PhysicsWorld::new();
+        world.integration_parameters.warmstart_joints = warm;
+        world.integration_parameters.num_internal_pgs_iterations = 2;
+        world
+            .integration_parameters
+            .num_internal_stabilization_iterations = 2;
+        let ground = world.insert_body(RigidBodyBuilder::fixed());
+        let mut first = None;
+        for i in 0..66 {
+            let pos = Vector::new(i as f32 * 3.0, 2.0, 0.2);
+            let rb = world.insert_body(
+                RigidBodyBuilder::dynamic()
+                    .translation(pos)
+                    .linvel(Vector::new(0.8, 0.3, -0.2))
+                    .angvel(Vector::new(-0.2, 0.5, 0.17)),
+            );
+            world.insert_collider(ColliderBuilder::cuboid(0.4, 0.5, 0.6), Some(rb));
+            let parent = if i == 65 { first.unwrap() } else { ground };
+            let joint = FixedJointBuilder::new()
+                .local_anchor1(if i == 65 {
+                    pos - Vector::new(0.0, 2.0, 0.2)
+                } else {
+                    pos
+                })
+                .local_anchor2(Vector::new(0.02, 0.1, 0.05));
+            world.insert_impulse_joint(parent, rb, joint);
+            first.get_or_insert(rb);
+        }
+        let mut hash = 0xcbf29ce484222325u64;
+        for _ in 0..3 {
+            world.step();
+            let mut record =
+                |v: f32| hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
+            for (_, rb) in world.bodies.iter() {
+                for v in rb
+                    .translation()
+                    .to_array()
+                    .into_iter()
+                    .chain(rb.rotation().to_array())
+                    .chain(rb.linvel().to_array())
+                    .chain(rb.angvel().to_array())
+                {
+                    record(v);
+                }
+            }
+            for (_, joint) in world.impulse_joints.iter() {
+                for &v in joint.impulses.iter() {
+                    record(v);
+                }
+            }
+        }
+        assert_eq!(
+            hash,
+            if warm {
+                9378246941098499490
+            } else {
+                17928925145379192315
+            }
+        );
     }
 }

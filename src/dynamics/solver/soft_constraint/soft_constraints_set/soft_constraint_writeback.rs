@@ -1,6 +1,5 @@
 //! Writeback of the solved state to the soft bodies: element impulses and plastic flow, particle poses and velocities, shape-matching, volume and attachment state.
 
-use core::ops::Range;
 use core::sync::atomic::Ordering;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -14,19 +13,23 @@ use super::super::soft_element_constraint::SoftScalarConstraintWriteback;
 use super::super::soft_element_constraint::dihedral_gradients;
 use super::*;
 
-impl SoftConstraintsSet {
+impl SoftSolver<'_> {
     /// Writes the accumulated impulses (and shape-matching rotations) back to the soft bodies,
     /// applies the elastic cells' plastic flow (`dt`: the step length) and updates the elements'
     /// smoothed tear load. SAFETY: `range` constraints write disjoint elements, one worker each.
-    pub unsafe fn writeback_constraints(&self, range: Range<usize>, dt: Real) {
+    pub unsafe fn writeback_constraints(&self, ai: usize, dt: Real) {
         // Virtual index space: the scalar constraints first, then the elastic-cell block constraints.
         let num_scalar_constraints = self.scalar_constraints.len();
-        for idx in range {
+        let awake = &self.awake[ai];
+        let rows = &self.element_rows[awake.element_rows.clone()];
+        if rows.is_empty() {
+            return;
+        }
+        let sb = unsafe { &mut *awake.ptr };
+        let material = sb.material;
+        for &idx in rows {
             if idx < num_scalar_constraints {
                 let constraint = &self.scalar_constraints[idx];
-                let awake = &self.awake[constraint.soft_body as usize];
-                let sb = unsafe { &mut *awake.ptr };
-                let material = sb.material;
                 let impulse = crate::utils::canonicalize_zero(constraint.impulse);
                 match constraint.writeback {
                     SoftScalarConstraintWriteback::Edge => {
@@ -77,9 +80,6 @@ impl SoftConstraintsSet {
                 }
             } else {
                 let constraint = &self.elastic_constraints[idx - num_scalar_constraints];
-                let awake = &self.awake[constraint.soft_body as usize];
-                let sb = unsafe { &mut *awake.ptr };
-                let material = sb.material;
                 let resistance = if material.tear_strain.is_some() {
                     let c = &sb.cells[constraint.element as usize];
                     sb.effective_tear_resistance(c.tear_resistance, &c.vertices)
@@ -155,7 +155,7 @@ impl SoftConstraintsSet {
 
     /// Writes back the shape-matching, volume-piece and attachment state (serial).
     pub fn writeback_bodies(&self) {
-        for constraint in &self.attachments {
+        for constraint in &self.attachments[0..self.attachments.len()] {
             // SAFETY: serial stage, exclusive access.
             let ptr = self.awake[constraint.soft_body as usize].ptr;
             let sb = unsafe { &mut *ptr };
@@ -163,7 +163,7 @@ impl SoftConstraintsSet {
                 a.impulse = constraint.impulse;
             }
         }
-        for awake in &self.awake {
+        for awake in &self.awake[0..self.awake.len()] {
             // SAFETY: serial stage, exclusive access.
             let sb = unsafe { &mut *awake.ptr };
             if !awake.awake_clusters.is_empty() {

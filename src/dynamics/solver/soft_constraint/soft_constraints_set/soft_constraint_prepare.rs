@@ -11,7 +11,7 @@ use crate::utils::{AngularInertiaOps, CrossProduct};
 
 use super::*;
 
-impl SoftConstraintsSet {
+impl SoftSolver<'_> {
     /// Per-pass prepare of one awake soft body: the substep's first pass (`update`) applies the
     /// deformation damping and refits what only moves with the poses; every pass refits the
     /// shape-matching goal velocities. Writes only this body's entries and particle velocities.
@@ -258,6 +258,8 @@ impl SoftConstraintsSet {
         }
     }
 
+}
+impl SoftConstraintsSet {
     /// Fills the solver bodies of the awake soft bodies' particles: a pinned one is kinematic
     /// (zero inverse mass, velocity to its target), a free one gets scaled gravity and user force.
     /// `group_dt(group)` is the group's substep length, `step_dt` the whole step's.

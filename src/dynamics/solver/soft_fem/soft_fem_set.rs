@@ -114,7 +114,7 @@ impl SoftFemSet {
         self.fem_of_awake
             .resize(soft_constraints.awake.len(), u32::MAX);
         self.groups.resize(num_groups.max(1), 0..0);
-        if soft_constraints.is_empty() {
+        if soft_constraints.awake.is_empty() {
             // Bodies whose soft body was removed would otherwise keep their system forever; the
             // sweep is only worth its cost once the map has grown well past what is in use.
             if self.systems.len() > 64 {
@@ -372,18 +372,17 @@ impl SoftFemSet {
     /// the responses and gains of every constraint side planned by [`Self::plan_responses`].
     /// # Safety
     /// One worker per index per stage; the body writes only its own system, ranges and side gains.
-    pub unsafe fn compute_responses(&self, index: usize, soft: *mut SoftConstraintsSet) {
+    pub unsafe fn compute_responses(&self, index: usize, soft: &mut crate::dynamics::solver::soft_constraint::soft_constraints_set::SoftSolver) {
         let entry = &self.active[index];
         let system = unsafe { &mut *entry.system };
         let params = &entry.params;
         system.factorize_step_matrix(entry.dt, params);
-        let soft = unsafe { &mut *soft };
         let n = entry.num_particles as usize;
         let first = entry.first_slot;
-        let pool = soft.fem_responses.as_mut_ptr();
+        let pool = &soft.fem_responses;
         // SAFETY: the ranges were reserved for this body alone (see `plan_responses`).
         let range = |start: u32, len: usize| unsafe {
-            core::slice::from_raw_parts_mut(pool.add(start as usize), len)
+            pool.range_mut(start as usize..start as usize + len)
         };
         let in_body = |slot: u32| slot != u32::MAX && slot >= first && slot < first + n as u32;
 
@@ -393,20 +392,20 @@ impl SoftFemSet {
         system.clear_columns();
         for r in &self.refs[index] {
             match *r {
-                FemConstraintRef::Contact { constraint, side } => {
-                    let c = &soft.contacts[constraint as usize];
-                    let Some(fem) = c.fem[side as usize] else {
+                FemConstraintRef::Contact { constraint, side } => unsafe {
+                    let c = soft.contacts.at(constraint as usize);
+                    let Some(fem) = (*c).fem[side as usize] else {
                         continue;
                     };
                     if side == 0 {
                         for k in 0..CONTACT_ANCHORS {
-                            if c.particles[k] != u32::MAX && c.weights[k] != 0.0 {
-                                system.load_particle(c.support_particle[k]);
+                            if (*c).particles[k] != u32::MAX && (*c).weights[k] != 0.0 {
+                                system.load_particle((*c).support_particle[k]);
                             }
                         }
                     }
                     if side == 1 || fem.covers_other {
-                        match &c.element {
+                        match &(*c).element {
                             Some(e) => {
                                 for k in 0..CONTACT_ANCHORS {
                                     if in_body(e.particles[k]) && e.weights[k] != 0.0 {
@@ -415,8 +414,8 @@ impl SoftFemSet {
                                 }
                             }
                             None => {
-                                if in_body(c.body) {
-                                    system.load_particle(c.body - first);
+                                if in_body((*c).body) {
+                                    system.load_particle((*c).body - first);
                                 }
                             }
                         }
@@ -441,10 +440,10 @@ impl SoftFemSet {
 
         for r in &self.refs[index] {
             match *r {
-                FemConstraintRef::Contact { constraint, side } => {
-                    let c = &mut soft.contacts[constraint as usize];
+                FemConstraintRef::Contact { constraint, side } => unsafe {
+                    let c = soft.contacts.at(constraint as usize);
                     let side = side as usize;
-                    let Some(fem) = c.fem[side] else {
+                    let Some(fem) = (*c).fem[side] else {
                         continue;
                     };
                     // The anchors of each side with their barycentric weights, the other
@@ -457,16 +456,16 @@ impl SoftFemSet {
                     let support_side = side == 0;
                     if support_side {
                         for k in 0..CONTACT_ANCHORS {
-                            if c.particles[k] != u32::MAX && c.weights[k] != 0.0 {
-                                anchors[num] = (c.support_particle[k], c.weights[k]);
+                            if (*c).particles[k] != u32::MAX && (*c).weights[k] != 0.0 {
+                                anchors[num] = ((*c).support_particle[k], (*c).weights[k]);
                                 num += 1;
-                                let w = c.weights[k] * c.weights[k] * c.im_particles[k];
+                                let w = (*c).weights[k] * (*c).weights[k] * (*c).im_particles[k];
                                 lumped.iter_mut().for_each(|l| *l += w);
                             }
                         }
                     }
                     if !support_side || fem.covers_other {
-                        match &c.element {
+                        match &(*c).element {
                             Some(e) => {
                                 for k in 0..CONTACT_ANCHORS {
                                     if in_body(e.particles[k]) && e.weights[k] != 0.0 {
@@ -478,12 +477,12 @@ impl SoftFemSet {
                                 }
                             }
                             None => {
-                                if in_body(c.body) {
-                                    let p = c.body - first;
+                                if in_body((*c).body) {
+                                    let p = (*c).body - first;
                                     anchors[num] = (p, -1.0);
                                     num += 1;
                                     // SAFETY: read-only access to the body's particles.
-                                    let im = unsafe { &*entry.body }.particles[p as usize].inv_mass;
+                                    let im = (&*entry.body).particles[p as usize].inv_mass;
                                     lumped.iter_mut().for_each(|l| *l += im);
                                 }
                             }
@@ -491,7 +490,7 @@ impl SoftFemSet {
                     }
                     let anchors = &anchors[..num];
                     let directions: [Vector; DIM] =
-                        core::array::from_fn(|k| if k == 0 { c.dir } else { c.tangents[k - 1] });
+                        core::array::from_fn(|k| if k == 0 { (*c).dir } else { (*c).tangents[k - 1] });
                     let mut gains = [0.0; DIM];
                     for (k, d) in directions.iter().enumerate() {
                         let d = *d;
@@ -508,7 +507,7 @@ impl SoftFemSet {
                         // spread through the true response, keeping its constraints consistent.
                         gains = lumped;
                     }
-                    c.fem[side].as_mut().unwrap().gains = gains;
+                    (&mut *(&raw mut (*c).fem[side])).as_mut().unwrap().gains = gains;
                 }
                 FemConstraintRef::Attachment(constraint) => {
                     let r = &mut soft.attachments[constraint as usize];

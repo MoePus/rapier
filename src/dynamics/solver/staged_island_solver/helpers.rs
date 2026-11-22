@@ -124,18 +124,19 @@ impl VelocitySolver {
     /// The multibody part of `integrate_positions`, used by the staged solver
     /// (regular solver bodies are integrated in parallel by the workers).
     pub(super) fn integrate_multibody_positions(
-        &mut self,
+        roots: &[crate::dynamics::MultibodyLinkId],
+        velocities: &DVector,
+        increments: &mut DVector,
         params: &IntegrationParameters,
         is_last_substep: bool,
         bodies: &mut RigidBodySet,
         multibodies: &mut MultibodyJointSet,
     ) {
-        for link in &self.multibody_roots {
+        for link in roots {
             let multibody = multibodies
                 .get_multibody_mut_internal(link.multibody)
                 .unwrap();
-            let solver_vels = self
-                .generic_solver_vels
+            let solver_vels = velocities
                 .rows(multibody.solver_id as usize, multibody.ndofs());
             multibody.velocities.copy_from(&solver_vels);
             multibody.integrate(params.dt);
@@ -147,8 +148,7 @@ impl VelocitySolver {
                 multibody.update_mass_matrix(params.dt, bodies);
                 multibody.update_acceleration(params.dt, bodies);
 
-                let mut solver_vels_incr = self
-                    .generic_solver_vels_increment
+                let mut solver_vels_incr = increments
                     .rows_mut(multibody.solver_id as usize, multibody.ndofs());
                 solver_vels_incr.axpy(params.dt, &multibody.accelerations, 0.0);
             }

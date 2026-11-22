@@ -348,6 +348,8 @@ impl SoftConstraintsSet {
         self.contact_workspace = workspace;
     }
 
+}
+impl super::soft_constraints_set::SoftSolver<'_> {
     /// Solves the constraints of one contact chunk: update, optional warm start, one Gauss-Seidel
     /// sweep. Chunks of one color hold pairwise-disjoint solver bodies, so they are solved
     /// concurrently.
@@ -370,7 +372,7 @@ impl SoftConstraintsSet {
             fem_responses,
             ..
         } = self;
-        let pool: &[Vector] = fem_responses;
+        let pool: &[Vector] = &fem_responses[0..fem_responses.len()];
         for &constraint in &contact_chunk_constraints[contact_chunks[chunk].clone()] {
             let c = &mut contacts[constraint as usize];
             if wo_bias && c.soft_other && c.dist0 > 0.0 {

@@ -37,6 +37,10 @@ use crate::dynamics::solver::contact_constraint::{
 use parry::math::SimdReal;
 
 use self::sync::StageSync;
+use crate::dynamics::solver::{GenericContactConstraint, GenericContactConstraintBuilder, GenericJointConstraint, GenericJointConstraintBuilder, JointConstraint, JointConstraintBuilder, JointConstraintBuilderSimd, SolverVel};
+use crate::dynamics::solver::solver_body::{Slots, SolverBodies};
+use crate::dynamics::MultibodyLinkId;
+use crate::math::DVector;
 
 /// Number of work items claimed at once by a worker.
 const BODY_BATCH: usize = 256;
@@ -73,8 +77,7 @@ struct ChunkSegment {
     len: u32,
 }
 
-// SAFETY: read-only view over storage that is not mutated during the solver
-// scope (same contract as `ManifoldStore`).
+// SAFETY: the referenced bucket stays immutable throughout the solver scope.
 unsafe impl Send for ChunkSegment {}
 unsafe impl Sync for ChunkSegment {}
 
@@ -174,15 +177,10 @@ struct SharedCtx<'a> {
     groups: &'a [GroupLayout],
     color_ranges: &'a [(u8, Range<usize>)],
     joint_color_ranges: &'a [(u8, Range<usize>)],
-    joint_rows: &'a [Range<usize>],
-    /// Constraint-row range of each SIMD joint chunk in
-    /// `joint_constraints.simd_velocity_constraints`.
-    joint_chunk_rows: &'a [Range<usize>],
     island_bodies: &'a [RigidBodyHandle],
     /// Sleeping bodies filled as read-only (kinematic-like) solver bodies after
     /// the island's own bodies (slot id = `island_bodies.len() + position`).
     /// Never written back.
-    has_multibodies: bool,
     base_params: &'a IntegrationParameters,
     /// Raw manifold resolution: constraint generation reads manifolds through
     /// it, the impulse-writeback stage writes them back through it.
@@ -190,12 +188,26 @@ struct SharedCtx<'a> {
     joints: *mut JointGraphEdge,
     num_joints: usize,
 
-    velocity_solver: *mut VelocitySolver,
-    joint_constraints: *mut JointConstraintsSet,
-    contact_constraints: *mut ContactConstraintsSet,
+    solver_bodies: SolverBodies<'a>,
+    increments: Slots<'a, SolverVel<Real>>,
+    #[cfg(feature = "dim3")]
+    gyro: Slots<'a, crate::dynamics::solver::velocity_solver::GyroParams>,
+    multibody_roots: &'a [MultibodyLinkId],
+    generic_vels: *mut DVector,
+    generic_increments: *mut DVector,
+    scalar_builders: Slots<'a, JointConstraintBuilder>,
+    wide_builders: Slots<'a, JointConstraintBuilderSimd>,
+    scalar_rows: Slots<'a, JointConstraint<Real, 1>>,
+    wide_rows: Slots<'a, JointConstraint<SimdReal, SIMD_WIDTH>>,
+    generic_joint_builders: &'a [GenericJointConstraintBuilder],
+    generic_joints: Slots<'a, GenericJointConstraint>,
+    joint_jacobians: *mut DVector,
+    generic_contact_builders: &'a [GenericContactConstraintBuilder],
+    generic_contacts: Slots<'a, GenericContactConstraint>,
+    contact_jacobians: &'a DVector,
     /// The soft-body constraints of the awake soft bodies (empty when the step has none: every soft
     /// stage is then skipped, identically on every worker).
-    soft_constraints: *mut SoftConstraintsSet,
+    soft_constraints: crate::dynamics::solver::soft_constraint::soft_constraints_set::SoftSolver<'a>,
     /// The FEM systems of the awake soft bodies that selected the FEM solver (empty when the
     /// step has none: every FEM stage is then skipped, identically on every worker).
     #[cfg(feature = "fem")]
@@ -210,6 +222,7 @@ struct SharedCtx<'a> {
     use_twist: bool,
 
     bodies: *mut RigidBodySet,
+    body_entries: core::cell::UnsafeCell<crate::data::arena::RawArena<'a, crate::dynamics::RigidBody>>,
     multibodies: *mut MultibodyJointSet,
     /// Set by the body-copy stage when any island body has gyroscopic forces
     /// enabled (3D); gates the per-substep gyroscopic pass. Published before
@@ -275,10 +288,6 @@ pub(crate) struct StagedIslandSolver {
     /// Workspace: the overflow-color manifolds handed to the greedy body-mask
     /// grouper (snapshotted to sidestep an aliasing borrow of `contact_constraints`).
     overflow_workspace: Vec<ContactRef>,
-    /// Constraint-row range of each scalar joint builder in
-    /// `joint_constraints.velocity_constraints` (a joint yields several rows which
-    /// must be solved by a same worker since they touch the same bodies).
-    joint_rows: Vec<Range<usize>>,
     // Staged joint-assembly persistence: coloring/chunk layout/builders reused while the joint
     // list, island layout, assembly inputs AND every parallel-joint-chunk body's
     // contact color mask are unchanged (a color-`c` joint chunk must still avoid contact-color-`c` bodies).
@@ -330,7 +339,6 @@ impl StagedIslandSolver {
             joint_sig_workspace: Vec::new(),
             joint_overflow_workspace: Vec::new(),
             joint_overflow_range: 0..0,
-            joint_rows: Vec::new(),
             staged_joints_valid: false,
             prev_staged_active_set_epoch: 0,
             prev_staged_assembly_epoch: 0,

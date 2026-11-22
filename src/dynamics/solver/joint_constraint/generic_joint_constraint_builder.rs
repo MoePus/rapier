@@ -16,7 +16,6 @@ use crate::utils;
 use crate::utils::{ComponentMul, IndexMut2, MatrixColumn};
 
 use crate::dynamics::integration_parameters::SpringCoefficients;
-use crate::dynamics::solver::joint_num_constraints;
 use crate::dynamics::solver::solver_body::SolverBodies;
 #[cfg(feature = "dim3")]
 use crate::utils::AngularInertiaOps;
@@ -55,7 +54,8 @@ pub struct JointGenericExternalConstraintBuilder {
     // the world_com is actually in local-space.
     local_body1: JointSolverBody<Real, 1>,
     local_body2: JointSolverBody<Real, 1>,
-    multibodies_ndof: usize,
+    jacobian_len: usize,
+    num_rows: usize,
     constraint_id: usize,
 }
 
@@ -112,7 +112,12 @@ impl JointGenericExternalConstraintBuilder {
             LinkOrBody::Body(solver_vel2)
         };
 
+        if let (LinkOrBody::Link(a), LinkOrBody::Link(b)) = (link1, link2)
+            && a.multibody == b.multibody {
+            multibodies_ndof /= 2;
+        }
         if multibodies_ndof == 0 {
+            *out_builder = GenericJointConstraintBuilder::Empty;
             return;
         }
 
@@ -156,11 +161,12 @@ impl JointGenericExternalConstraintBuilder {
             j_id: starting_j_id,
             local_body1,
             local_body2,
-            multibodies_ndof,
+            jacobian_len: required_jacobian_len - starting_j_id,
+            num_rows,
             constraint_id: *out_constraint_id,
         });
 
-        *out_constraint_id += joint_num_constraints(joint);
+        *out_constraint_id += num_rows;
     }
 
     pub fn update(
@@ -171,11 +177,6 @@ impl JointGenericExternalConstraintBuilder {
         jacobians: &mut DVector,
         out: &mut [GenericJointConstraint],
     ) {
-        if self.multibodies_ndof == 0 {
-            // The joint is between two static bodies, no constraint needed.
-            return;
-        }
-
         // NOTE: right now, the "update", is basically reconstructing all the
         //       constraints. Could we make this more incremental?
         let pos1;
@@ -236,7 +237,7 @@ impl JointGenericExternalConstraintBuilder {
 
         let mut j_id = self.j_id;
 
-        GenericJointConstraint::lock_axes(
+        let written = GenericJointConstraint::lock_axes(
             params,
             self.joint_id,
             &joint_body1,
@@ -248,8 +249,10 @@ impl JointGenericExternalConstraintBuilder {
             &self.joint,
             jacobians,
             &mut j_id,
-            &mut out[self.constraint_id..],
+            &mut out[self.constraint_id..self.constraint_id + self.num_rows],
         );
+        assert_eq!(written, self.num_rows);
+        assert_eq!(j_id, self.j_id + self.jacobian_len);
     }
 }
 
