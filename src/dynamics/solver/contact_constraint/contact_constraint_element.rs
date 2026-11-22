@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 use crate::dynamics::solver::SolverVel;
 use crate::math::{DIM, TangentImpulse};
 #[cfg(feature = "dim3")]

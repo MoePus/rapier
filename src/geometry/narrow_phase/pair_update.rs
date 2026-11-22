@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 //! The per-pair contact-update kernel shared by `compute_contacts`' serial and
 //! parallel dispatch paths: contact recycling, pair filtering, manifold
 //! computation, solver-contact generation, and begin/end-touch bookkeeping.
@@ -6,8 +7,6 @@ use super::{
     PAIR_HINT_COUNT_MASK, PAIR_HINT_DYN_BIT, clear_filtered_pair, pair_qualified_manifold_count,
     single_manifold_bucket_drift,
 };
-#[cfg(not(feature = "parallel"))]
-use crate::alloc_prelude::*;
 use crate::dynamics::{
     CoefficientCombineRule, ImpulseJointSet, MultibodyJointSet, RigidBodyDominance, RigidBodySet,
     RigidBodyType,
@@ -29,7 +28,7 @@ use parry::utils::PoseOpt;
 pub(super) struct HintsPtr(pub(super) *mut u16);
 unsafe impl Sync for HintsPtr {}
 
-/// A begin/end-touch transition detected by [`process_pair`]:
+/// A begin/end-touch transition detected by [`finish_pair`]:
 /// `(edge id, parent 1, parent 2, has_any_active_contact)`.
 ///
 /// Everything a transition triggers (event emission, wake-ups, solver
@@ -44,7 +43,7 @@ pub(super) type PairTransition = (
     bool,
 );
 
-// Outcome tags returned by `process_pair` (statistics only).
+// Outcome tags returned by `finish_pair` (statistics only).
 pub(super) const OUTCOME_SKIPPED: u8 = 0;
 pub(super) const OUTCOME_RECYCLED: u8 = 1;
 pub(super) const OUTCOME_FULL: u8 = 2;
@@ -64,15 +63,19 @@ pub(super) const OUTCOME_FULL_COMPOSITE: u8 = 5;
 // incremental reconcile needs, so the graph must be rebuilt from scratch (rare).
 pub(super) const OUTCOME_CLEARED_IN_GRAPH: u8 = 6;
 
-/// The per-pair contact update shared by `NarrowPhase::compute_contacts`'
-/// single-threaded and parallel dispatch paths; returns an `OUTCOME_*` tag.
+pub(super) enum PairGeometry {
+    Unchanged(u8),
+    Updated { had_contact: bool, outcome: u8 },
+    Manifolds { had_contact: bool, solver_flags: SolverFlags, soft_prediction: Real },
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn process_pair(
-    edge: &mut crate::data::graph::Edge<ContactPair>,
+pub(super) fn prepare_pair(
+    pair: &mut ContactPair,
     edge_id: u32,
+    previous_touching: Option<bool>,
     prediction_distance: Real,
     dt: Real,
-    contact_clustering: bool,
     // Contact-recycling drift threshold; `0.0` disables recycling.
     contact_recycle_distance: Real,
     bodies: &RigidBodySet,
@@ -84,10 +87,7 @@ pub(super) fn process_pair(
     awake_body_mask: &[bool],
     hints_ptr: &HintsPtr,
     soft: Option<&super::soft_contacts::SoftDetectionCtx>,
-    #[cfg(not(feature = "parallel"))] transitions: &mut Vec<PairTransition>,
-    #[cfg(feature = "parallel")] snd: &std::sync::mpsc::Sender<PairTransition>,
-) -> u8 {
-    let pair = &mut edge.weight;
+) -> PairGeometry {
     let co1 = &colliders[pair.collider1];
     let co2 = &colliders[pair.collider2];
 
@@ -106,7 +106,7 @@ pub(super) fn process_pair(
     {
         // Neither collider was changed by the user nor possibly moved by the
         // simulation (its parent body is asleep or fixed).
-        return OUTCOME_SKIPPED;
+        return PairGeometry::Unchanged(OUTCOME_SKIPPED);
     }
 
     // Contact recycling: if the relative pose barely moved since the
@@ -164,17 +164,17 @@ pub(super) fn process_pair(
                             *hint & PAIR_HINT_DYN_BIT != 0 && *hint & PAIR_HINT_COUNT_MASK != 0;
                     }
 
-                    return if requalified {
+                    return PairGeometry::Unchanged(if requalified {
                         OUTCOME_RECYCLED_REQUALIFIED
                     } else {
                         OUTCOME_RECYCLED
-                    };
+                    });
                 }
             }
         }
     }
 
-    let had_any_active_contact = pair.has_any_active_contact();
+    let had_any_active_contact = previous_touching.unwrap_or_else(|| pair.has_any_active_contact());
     let rb_handle1 = co1.parent.map(|p| p.handle);
     let rb_handle2 = co2.parent.map(|p| p.handle);
     let mut outcome = OUTCOME_SKIPPED;
@@ -194,9 +194,6 @@ pub(super) fn process_pair(
         let rb_type1 = rb1.map(|rb| rb.body_type).unwrap_or(RigidBodyType::Fixed);
         let rb_type2 = rb2.map(|rb| rb.body_type).unwrap_or(RigidBodyType::Fixed);
 
-        #[cfg(feature = "dim3")]
-        let soft_surface_pair =
-            co1.deformable_mesh_ref.is_some() || co2.deformable_mesh_ref.is_some();
         let two_soft_surfaces =
             co1.deformable_mesh_ref.is_some() && co2.deformable_mesh_ref.is_some();
 
@@ -356,19 +353,6 @@ pub(super) fn process_pair(
         };
 
         outcome = OUTCOME_FULL;
-        let friction = CoefficientCombineRule::combine(
-            co1.material.friction,
-            co2.material.friction,
-            co1.material.friction_combine_rule,
-            co2.material.friction_combine_rule,
-        );
-        let restitution = CoefficientCombineRule::combine(
-            co1.material.restitution,
-            co2.material.restitution,
-            co1.material.restitution_combine_rule,
-            co2.material.restitution_combine_rule,
-        );
-
         /*
          *
          * Handle two soft colliders.
@@ -422,8 +406,6 @@ pub(super) fn process_pair(
          * Handle soft-vs-rigid and rigid-vs-rigid.
          *
          */
-        let (collider1, collider2) = (pair.collider1, pair.collider2);
-
         let Some(rigid) = pair.rigid_mut() else {
             break 'emit_events;
         };
@@ -443,6 +425,70 @@ pub(super) fn process_pair(
             effective_prediction_distance,
             &mut rigid.manifolds,
             &mut rigid.workspace,
+        );
+
+        return PairGeometry::Manifolds { had_contact: had_any_active_contact, solver_flags, soft_prediction: soft_body_prediction };
+    }
+    PairGeometry::Updated { had_contact: had_any_active_contact, outcome }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_pair(
+    pair: &mut ContactPair,
+    edge_id: u32,
+    geometry: PairGeometry,
+    prediction_distance: Real,
+    dt: Real,
+    contact_clustering: bool,
+    contact_recycle_distance: Real,
+    bodies: &RigidBodySet,
+    colliders: &ColliderSet,
+    hooks: &dyn PhysicsHooks,
+    hints_ptr: &HintsPtr,
+    soft: Option<&super::soft_contacts::SoftDetectionCtx>,
+) -> (u8, Option<PairTransition>) {
+    let (had_any_active_contact, outcome, manifolds) = match geometry {
+        PairGeometry::Unchanged(result) => return (result, None),
+        PairGeometry::Updated {
+            had_contact,
+            outcome,
+        } => (had_contact, outcome, None),
+        PairGeometry::Manifolds {
+            had_contact,
+            solver_flags,
+            soft_prediction,
+        } => (
+            had_contact,
+            OUTCOME_FULL,
+            Some((solver_flags, soft_prediction)),
+        ),
+    };
+    let (collider1, collider2) = (pair.collider1, pair.collider2);
+    let co1 = &colliders[collider1];
+    let co2 = &colliders[collider2];
+    let rb_handle1 = co1.parent.map(|p| p.handle);
+    let rb_handle2 = co2.parent.map(|p| p.handle);
+    if let Some((solver_flags, soft_body_prediction)) = manifolds {
+        let rigid = pair.rigid_mut().unwrap();
+        let rb1 = rb_handle1.map(|h| &bodies[h]);
+        let rb2 = rb_handle2.map(|h| &bodies[h]);
+        let rb_type1 = rb1.map_or(RigidBodyType::Fixed, |rb| rb.body_type);
+        let rb_type2 = rb2.map_or(RigidBodyType::Fixed, |rb| rb.body_type);
+        let active_hooks = co1.flags.active_hooks | co2.flags.active_hooks;
+        #[cfg(feature = "dim3")]
+        let soft_surface_pair =
+            co1.deformable_mesh_ref.is_some() || co2.deformable_mesh_ref.is_some();
+        let friction = CoefficientCombineRule::combine(
+            co1.material.friction,
+            co2.material.friction,
+            co1.material.friction_combine_rule,
+            co2.material.friction_combine_rule,
+        );
+        let restitution = CoefficientCombineRule::combine(
+            co1.material.restitution,
+            co2.material.restitution,
+            co1.material.restitution_combine_rule,
+            co2.material.restitution_combine_rule,
         );
 
         if let Some(soft) =
@@ -728,7 +774,7 @@ pub(super) fn process_pair(
                 contact_recycle_distance.min(prediction_distance)
             };
             rigid.recycle_state = Some(crate::geometry::ContactRecycleState {
-                pos12,
+                pos12: co1.pos.inv_mul(&co2.pos),
                 rot1: co1.pos.rotation,
                 rot2: co2.pos.rotation,
                 max_extent,
@@ -745,13 +791,12 @@ pub(super) fn process_pair(
      */
     let has_any_active_contact = pair.has_any_active_contact();
 
-    if has_any_active_contact != had_any_active_contact {
-        let transition = (edge_id, rb_handle1, rb_handle2, has_any_active_contact);
-        #[cfg(not(feature = "parallel"))]
-        transitions.push(transition);
-        #[cfg(feature = "parallel")]
-        let _ = snd.send(transition);
-    }
+    let transition = (has_any_active_contact != had_any_active_contact).then_some((
+        edge_id,
+        rb_handle1,
+        rb_handle2,
+        has_any_active_contact,
+    ));
 
     // Update the pair's solver-qualification hint from its final state
     // (this point is reached by every path that may have changed the
@@ -796,10 +841,10 @@ pub(super) fn process_pair(
     // so signal a full rebuild. Must be checked before the `FULL_CLEAN` shortcut: a
     // surviving manifold can look "clean" while a dropped sibling leaked its graph slot.
     if outcome == OUTCOME_FULL && pair.rigid().is_some_and(|r| r.workspace.is_some()) {
-        return OUTCOME_FULL_COMPOSITE;
+        return (OUTCOME_FULL_COMPOSITE, transition);
     }
     if outcome == OUTCOME_FULL && !membership_changed {
-        return OUTCOME_FULL_CLEAN;
+        return (OUTCOME_FULL_CLEAN, transition);
     }
-    outcome
+    (outcome, transition)
 }

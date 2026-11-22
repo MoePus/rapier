@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 use super::{ContactConstraintNormalPart, ContactConstraintTangentPart};
 #[cfg(feature = "block-solver")]
 use crate::dynamics::solver::contact_constraint::BLOCK_SOLVER_MIN_CONDITION;
@@ -803,7 +804,8 @@ mod test {
         manifolds: [&ContactManifold; SIMD_WIDTH],
     ) -> ContactWithCoulombFriction<SimdReal> {
         let bodies = RigidBodySet::new();
-        let solver_bodies = SolverBodies::default();
+        let mut storage = crate::dynamics::solver::solver_body::SolverBodyStorage::default();
+        let solver_bodies = storage.view();
         // Zero-init exactly like the production constraint arenas.
         let mut builder: ContactWithCoulombFrictionBuilder = unsafe { core::mem::zeroed() };
         let mut constraint: ContactWithCoulombFriction<SimdReal> = unsafe { core::mem::zeroed() };

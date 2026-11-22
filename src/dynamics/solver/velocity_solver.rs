@@ -1,5 +1,5 @@
 use crate::alloc_prelude::*;
-use crate::dynamics::solver::solver_body::SolverBodies;
+use crate::dynamics::solver::solver_body::SolverBodyStorage;
 use crate::dynamics::{MultibodyLinkId, solver::SolverVel};
 #[cfg(feature = "dim3")]
 use crate::math::{AngVector, Rotation};
@@ -38,7 +38,7 @@ impl Default for GyroParams {
 /// init, PGS sweeps, integration, writeback) is driven by the staged solver's worker stages;
 /// this type only owns the reusable buffers they operate on.
 pub(crate) struct VelocitySolver {
-    pub solver_bodies: SolverBodies,
+    pub solver_bodies: SolverBodyStorage,
     pub solver_vels_increment: Vec<SolverVel<Real>>,
     pub generic_solver_vels: DVector,
     pub generic_solver_vels_increment: DVector,
@@ -53,7 +53,7 @@ pub(crate) struct VelocitySolver {
 impl VelocitySolver {
     pub fn new() -> Self {
         Self {
-            solver_bodies: SolverBodies::default(),
+            solver_bodies: SolverBodyStorage::default(),
             solver_vels_increment: Vec::new(),
             generic_solver_vels: DVector::zeros(0),
             generic_solver_vels_increment: DVector::zeros(0),

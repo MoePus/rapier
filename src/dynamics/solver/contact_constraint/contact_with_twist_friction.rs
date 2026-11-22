@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 use super::{
     ContactConstraintNormalPartSlim, ContactConstraintTangentPartSlim,
     ContactConstraintTwistPartSlim,
@@ -880,7 +881,8 @@ mod test {
         manifolds: [&ContactManifold; SIMD_WIDTH],
     ) -> ContactWithTwistFriction<SimdReal> {
         let bodies = RigidBodySet::new();
-        let solver_bodies = SolverBodies::default();
+        let mut storage = crate::dynamics::solver::solver_body::SolverBodyStorage::default();
+        let solver_bodies = storage.view();
         let mut builder: ContactWithTwistFrictionBuilder<SimdReal> = unsafe { core::mem::zeroed() };
         let mut constraint: ContactWithTwistFriction<SimdReal> = unsafe { core::mem::zeroed() };
         let ids: [ContactRef; SIMD_WIDTH] = core::array::from_fn(|ii| ContactRef {

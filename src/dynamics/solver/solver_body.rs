@@ -1,3 +1,4 @@
+// Formal source pin: formal/RapierVerify/JointRowVelocityFold.lean sha256:e2f16fdf469b31367c5613d5e60a126992db73111c844a0d72799ef5a481ba11
 use crate::alloc_prelude::*;
 use crate::dynamics::RigidBody;
 use crate::math::{Real, SPATIAL_DIM, Vector};
@@ -9,11 +10,11 @@ use parry::math::{Pose, Rotation, SIMD_WIDTH, SimdReal};
 use crate::utils::{SolverBlock, transpose_wide, transpose_wide_inv};
 
 macro_rules! aos(
-    ($data_repr: ident [ $idx: ident ] . $data_n: ident, $fallback: ident) => {
+    ($repr:ty, $data_repr: ident [ $idx: ident ] . $data_n: ident, $fallback: ident) => {
         // One 128-bit block per lane (`SIMD_WIDTH` inferred from the consumer).
         core::array::from_fn(|k| {
             if ($idx[k] as usize) < $data_repr.len() {
-                $data_repr[$idx[k] as usize].$data_n.0
+                unsafe { (*$data_repr.cast::<$repr>().add($idx[k] as usize)).$data_n.0 }
             } else {
                 $fallback.$data_n.0
             }
@@ -37,15 +38,88 @@ macro_rules! scatter(
 /// can read it without disturbing the SIMD-gathered `SolverVel`/`SolverPose` layouts.
 pub(crate) const SOLVER_BODY_ALLOW_FAST_ROTATION: u8 = 1;
 
+/// A frozen buffer. Indexing a worker's view borrows only the addressed slot.
+pub(crate) struct Slots<'a, T> {
+    ptr: *mut [T],
+    borrow: core::marker::PhantomData<&'a mut [T]>,
+}
+
+impl<'a, T> Slots<'a, T> {
+    pub fn new(slice: &'a mut [T]) -> Self {
+        Self { ptr: slice, borrow: core::marker::PhantomData }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize { self.ptr.len() }
+
+    /// The caller owns all accesses through this view for the duration of
+    /// the claim. Other workers may only write disjoint elements.
+    #[inline]
+    unsafe fn claimed(&self) -> Slots<'_, T> {
+        Slots { ptr: self.ptr, borrow: core::marker::PhantomData }
+    }
+
+    /// The caller exclusively owns the entire range until the borrow ends.
+    #[inline]
+    pub unsafe fn range_mut(&self, range: core::ops::Range<usize>) -> &mut [T] {
+        assert!(range.start <= range.end && range.end <= self.len());
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<T>().add(range.start), range.len()) }
+    }
+
+    #[inline]
+    pub fn at(&self, i: usize) -> *mut T {
+        assert!(i < self.len());
+        unsafe { self.ptr.cast::<T>().add(i) }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&T> {
+        (i < self.len()).then(|| unsafe { &*self.ptr.cast::<T>().add(i) })
+    }
+}
+
+impl<T> core::ops::Index<usize> for Slots<'_, T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, i: usize) -> &T { self.get(i).unwrap() }
+}
+
+impl<T> core::ops::IndexMut<usize> for Slots<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        unsafe { &mut *self.at(i) }
+    }
+}
+
+impl<T> core::ops::Index<core::ops::Range<usize>> for Slots<'_, T> {
+    type Output = [T];
+    fn index(&self, r: core::ops::Range<usize>) -> &[T] {
+        assert!(r.start <= r.end && r.end <= self.len());
+        unsafe { core::slice::from_raw_parts(self.ptr.cast::<T>().add(r.start), r.len()) }
+    }
+}
+
+impl<T> core::ops::IndexMut<core::ops::Range<usize>> for Slots<'_, T> {
+    fn index_mut(&mut self, r: core::ops::Range<usize>) -> &mut [T] {
+        unsafe {self.range_mut(r)}
+    }
+}
+
+pub struct SolverBodies<'a> {
+    pub(crate) vels: Slots<'a, SolverVel<Real>>,
+    pub(crate) poses: Slots<'a, SolverPose<Real>>,
+    pub(crate) flags: Slots<'a, u8>,
+}
+
 #[derive(Default)]
-pub struct SolverBodies {
+pub struct SolverBodyStorage {
     pub vels: Vec<SolverVel<Real>>,
     pub poses: Vec<SolverPose<Real>>,
     /// Per-body flag bytes (see `SOLVER_BODY_ALLOW_FAST_ROTATION`), indexed like `vels`/`poses`.
     pub flags: Vec<u8>,
 }
 
-impl SolverBodies {
+impl SolverBodyStorage {
     pub fn clear(&mut self) {
         self.vels.clear();
         self.poses.clear();
@@ -58,6 +132,17 @@ impl SolverBodies {
         self.flags.resize(sz, 0);
     }
 
+    pub fn view(&mut self) -> SolverBodies<'_> {
+        SolverBodies { vels: Slots::new(&mut self.vels), poses: Slots::new(&mut self.poses), flags: Slots::new(&mut self.flags) }
+    }
+}
+
+impl SolverBodies<'_> {
+    /// The caller restricts access to the slots owned by its stage and color.
+    #[inline]
+    pub(crate) unsafe fn claimed(&self) -> SolverBodies<'_> {
+        unsafe { SolverBodies { vels: self.vels.claimed(), poses: self.poses.claimed(), flags: self.flags.claimed() } }
+    }
     pub fn len(&self) -> usize {
         self.vels.len()
     }
@@ -196,25 +281,25 @@ impl SolverVelRepr {
 
 impl SolverVel<SimdReal> {
     #[inline]
-    pub fn gather(data: &[SolverVel<Real>], idx: [u32; SIMD_WIDTH]) -> Self {
+    pub(crate) fn gather(data: &Slots<SolverVel<Real>>, idx: [u32; SIMD_WIDTH]) -> Self {
         // TODO: double-check that the compiler is using simd loads and
         //       isn’t generating useless copies.
 
         let zero = SolverVelRepr::zero();
-        let data_repr: &[SolverVelRepr] = unsafe { core::mem::transmute(data) };
+        let data_repr = core::ptr::slice_from_raw_parts_mut(data.ptr.cast::<SolverVelRepr>(), data.len());
 
         #[cfg(feature = "dim2")]
         {
-            let aos = aos!(data_repr[idx].data0, zero);
+            let aos = aos!(SolverVelRepr, data_repr[idx].data0, zero);
             let soa = transpose_wide(aos);
             unsafe { core::mem::transmute(soa) }
         }
 
         #[cfg(feature = "dim3")]
         {
-            let aos0 = aos!(data_repr[idx].data0, zero);
+            let aos0 = aos!(SolverVelRepr, data_repr[idx].data0, zero);
             let soa0 = transpose_wide(aos0);
-            let aos1 = aos!(data_repr[idx].data1, zero);
+            let aos1 = aos!(SolverVelRepr, data_repr[idx].data1, zero);
             let soa1 = transpose_wide(aos1);
             unsafe { core::mem::transmute((soa0, soa1)) }
         }
@@ -222,7 +307,7 @@ impl SolverVel<SimdReal> {
 
     #[inline]
     #[cfg(feature = "dim2")]
-    pub fn scatter(self, data: &mut [SolverVel<Real>], idx: [u32; SIMD_WIDTH]) {
+    pub(crate) fn scatter(self, data: &mut Slots<SolverVel<Real>>, idx: [u32; SIMD_WIDTH]) {
         // TODO: double-check that the compiler is using simd loads and no useless copies.
         let soa: [SimdReal; 4] = unsafe { core::mem::transmute(self) };
         let aos = transpose_wide_inv(soa);
@@ -233,7 +318,7 @@ impl SolverVel<SimdReal> {
 
     #[inline]
     #[cfg(feature = "dim3")]
-    pub fn scatter(self, data: &mut [SolverVel<Real>], idx: [u32; SIMD_WIDTH]) {
+    pub(crate) fn scatter(self, data: &mut Slots<SolverVel<Real>>, idx: [u32; SIMD_WIDTH]) {
         let soa: [[SimdReal; 4]; 2] = unsafe { core::mem::transmute(self) };
         // TODO: double-check that the compiler is using simd loads and no useless copies.
         let aos0 = transpose_wide_inv(soa[0]);
@@ -301,15 +386,15 @@ impl<N: ScalarType> SolverTransform<N> {
 
 impl SolverTransform<SimdReal> {
     #[inline]
-    pub fn gather(data: &[SolverPose<Real>], idx: [u32; SIMD_WIDTH]) -> Self {
+    pub(crate) fn gather(data: &Slots<SolverPose<Real>>, idx: [u32; SIMD_WIDTH]) -> Self {
         let identity = SolverPoseRepr::identity();
-        let data_repr: &[SolverPoseRepr] = unsafe { core::mem::transmute(data) };
+        let data_repr = core::ptr::slice_from_raw_parts_mut(data.ptr.cast::<SolverPoseRepr>(), data.len());
 
         #[cfg(feature = "dim2")]
         {
             // In 2D the (rotation, translation) pair is exactly the first SIMD
             // block of the pose: one transposition instead of two.
-            let aos0 = aos!(data_repr[idx].data0, identity);
+            let aos0 = aos!(SolverPoseRepr, data_repr[idx].data0, identity);
             let soa0 = transpose_wide(aos0);
             unsafe { core::mem::transmute(soa0) }
         }
@@ -318,8 +403,8 @@ impl SolverTransform<SimdReal> {
         {
             // In 3D the quaternion + translation live in the first two SIMD
             // blocks of the pose: two transpositions instead of four.
-            let aos0 = aos!(data_repr[idx].data0, identity);
-            let aos1 = aos!(data_repr[idx].data1, identity);
+            let aos0 = aos!(SolverPoseRepr, data_repr[idx].data0, identity);
+            let aos1 = aos!(SolverPoseRepr, data_repr[idx].data1, identity);
             let soa0 = transpose_wide(aos0);
             let soa1 = transpose_wide(aos1);
 
@@ -369,17 +454,17 @@ impl SolverPoseRepr {
 
 impl SolverPose<SimdReal> {
     #[inline]
-    pub fn gather(data: &[SolverPose<Real>], idx: [u32; SIMD_WIDTH]) -> Self {
+    pub(crate) fn gather(data: &Slots<SolverPose<Real>>, idx: [u32; SIMD_WIDTH]) -> Self {
         // TODO: double-check that the compiler is using simd loads and
         //       isn’t generating useless copies.
 
         let identity = SolverPoseRepr::identity();
-        let data_repr: &[SolverPoseRepr] = unsafe { core::mem::transmute(data) };
+        let data_repr = core::ptr::slice_from_raw_parts_mut(data.ptr.cast::<SolverPoseRepr>(), data.len());
 
         #[cfg(feature = "dim2")]
         {
-            let aos0 = aos!(data_repr[idx].data0, identity);
-            let aos1 = aos!(data_repr[idx].data1, identity);
+            let aos0 = aos!(SolverPoseRepr, data_repr[idx].data0, identity);
+            let aos1 = aos!(SolverPoseRepr, data_repr[idx].data1, identity);
             let soa0 = transpose_wide(aos0);
             let soa1 = transpose_wide(aos1);
             unsafe { core::mem::transmute([soa0, soa1]) }
@@ -387,10 +472,10 @@ impl SolverPose<SimdReal> {
 
         #[cfg(feature = "dim3")]
         {
-            let aos0 = aos!(data_repr[idx].data0, identity);
-            let aos1 = aos!(data_repr[idx].data1, identity);
-            let aos2 = aos!(data_repr[idx].data2, identity);
-            let aos3 = aos!(data_repr[idx].data3, identity);
+            let aos0 = aos!(SolverPoseRepr, data_repr[idx].data0, identity);
+            let aos1 = aos!(SolverPoseRepr, data_repr[idx].data1, identity);
+            let aos2 = aos!(SolverPoseRepr, data_repr[idx].data2, identity);
+            let aos3 = aos!(SolverPoseRepr, data_repr[idx].data3, identity);
             let soa0 = transpose_wide(aos0);
             let soa1 = transpose_wide(aos1);
             let soa2 = transpose_wide(aos2);

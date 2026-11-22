@@ -234,6 +234,24 @@ impl Default for ActiveHooks {
 
 /// User-defined functions called by the physics engines during one timestep in order to customize its behavior.
 pub trait PhysicsHooks: crate::utils::MaybeSync {
+    /// Revision of the scene geometry used by contact queries. A callback that edits
+    /// that geometry must advance the revision before returning. A revision must
+    /// identify the same geometry throughout a batch of contact updates.
+    fn scene_geometry_revision(&self) -> u64 {
+        0
+    }
+
+    /// Returns whether scene geometry edits recorded since `initial_revision` can
+    /// change the contact geometry of the pair in `context`.
+    fn pair_geometry_invalidated(
+        &self,
+        initial_revision: u64,
+        _context: &PairFilterContext,
+        _prediction_distance: Real,
+    ) -> bool {
+        self.scene_geometry_revision() != initial_revision
+    }
+
     /// Applies the contact pair filter.
     ///
     /// Note that this method will only be called if at least one of the colliders

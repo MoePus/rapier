@@ -220,13 +220,11 @@ pub struct ContactPair {
     pub contacts: PairContacts,
 }
 
-/// The contacts of a [`ContactPair`], with a fixed layout: the solver addresses a pair's manifolds
-/// through raw pointers (see `ManifoldStore`), so the offset of the rigid contacts must not depend
-/// on the value.
+/// The contacts of a [`ContactPair`].
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone)]
 #[repr(C, u8)]
-#[allow(clippy::large_enum_variant)] // Boxing would move the manifolds off the fixed layout.
+#[allow(clippy::large_enum_variant)] // Keep rigid contacts inline.
 pub enum PairContacts {
     /// Contact manifolds: every pair but the pairs of two soft surfaces.
     Rigid(RigidPairContacts),

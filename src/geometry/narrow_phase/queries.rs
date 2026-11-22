@@ -9,13 +9,6 @@ use crate::geometry::{
 use parry::query::PersistentQueryDispatcher;
 
 impl NarrowPhase {
-    /// Per-body masks (indexed by rigid-body arena index) of the solver colors used
-    /// by each body's active contact pairs. Read by the staged island solver to
-    /// color joints in the same color space as the contacts.
-    pub(crate) fn body_solver_color_masks(&self) -> &[u128] {
-        &self.body_solver_color_masks
-    }
-
     /// The query dispatcher used by this narrow-phase to select the right collision-detection
     /// algorithms depending on the shape types.
     pub fn query_dispatcher(

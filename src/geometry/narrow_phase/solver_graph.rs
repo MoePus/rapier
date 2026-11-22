@@ -4,7 +4,7 @@
 
 use super::{NarrowPhase, PAIR_HINT_COUNT_MASK, PAIR_HINT_DYN_BIT};
 use crate::alloc_prelude::*;
-use crate::dynamics::solver::manifold_store::ManifoldStoreParts;
+use crate::dynamics::solver::manifold_store::ManifoldStore;
 use crate::dynamics::solver::solver_contact_graph::{
     ContactRef, GENERIC_BUCKET, GraphPos, SolverContactGraph, bucket_id,
 };
@@ -497,17 +497,6 @@ impl NarrowPhase {
         }
     }
 
-    /// Raw parts of the solver-facing `ManifoldStore` view: the contact graph's edge-array
-    /// pointer and length, type-erased so they stay holdable across a later exclusive
-    /// narrow-phase borrow.
-    /// A store built from these is only valid while the graph is unmutated (this step's solver scope).
-    pub(crate) fn manifold_store_parts(&mut self) -> ManifoldStoreParts {
-        ManifoldStoreParts::new(
-            self.contact_graph.graph.edges.as_mut_ptr(),
-            self.contact_graph.graph.edges.len(),
-        )
-    }
-
     /// Walks one pair's solver manifolds, reporting each ordinal's *desired* membership —
     /// `Some((bucket, solver_body_ids, color))` or `None`. Mirrors [`Self::reconcile_pair`]'s
     /// qualification exactly (the shadow validator proves both against the same spec).
@@ -834,10 +823,15 @@ impl NarrowPhase {
         );
     }
 
-    /// The persistent, incrementally-maintained per-color solver
-    /// contact graph, consumed directly by the single-threaded solver's
-    /// constraint assembly (see [`Self::maintain_solver_contact_graph`]).
-    pub(crate) fn solver_graph(&self) -> &SolverContactGraph {
-        &self.solver_contact_graph
+    /// Splits the solver's contact buckets and joint coloring masks from the
+    /// exclusively borrowed manifold storage after soft contact assembly.
+    pub(crate) fn solver_contacts(&mut self) -> (&SolverContactGraph, ManifoldStore<'_>, &[u128]) {
+        let edges = if self.solver_contact_graph.len() == 0 {
+            &mut [][..]
+        } else {
+            &mut self.contact_graph.graph.edges[..]
+        };
+        let pairs = edges.iter_mut().map(|e| &mut e.weight);
+        (&self.solver_contact_graph, ManifoldStore::new(pairs), &self.body_solver_color_masks)
     }
 }

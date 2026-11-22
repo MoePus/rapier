@@ -1,5 +1,6 @@
+// Formal source pin: formal/RapierVerify/ContactStabilizationReuse.lean sha256:38c4ea5abdd4aae2a96c0554d575d7eeaf3a730f996204c36b4b7ce75338bb09
 //! `NarrowPhase::compute_contacts`: the per-step contact-update drivers
-//! (single-threaded loop and broadcast parallel-for over the update
+//! (single-threaded and chunked traversal over the update
 //! candidates), plus the deferred solver-graph coloring pass.
 
 use super::pair_update::{
@@ -63,13 +64,10 @@ impl NarrowPhase {
         let hints_ptr = &hints_ptr;
 
         let query_dispatcher = &*self.query_dispatcher;
-        #[cfg(feature = "parallel")]
-        let (snd, rcv) = std::sync::mpsc::channel();
 
         // Edges fully updated this step (bucket membership may have changed) for the
         // incremental maintenance of `solver_contact_graph`; the parallel path
         // collects them through its fold/reduce below.
-        #[cfg(not(feature = "parallel"))]
         let mut solver_graph_dirty = {
             let mut d = core::mem::take(&mut self.solver_graph_dirty);
             d.clear();
@@ -77,7 +75,6 @@ impl NarrowPhase {
         };
         // Set when any composite pair (unstable manifold ordinals) was fully
         // updated this step, forcing a from-scratch solver-graph rebuild.
-        #[cfg(not(feature = "parallel"))]
         let mut force_full_rebuild = false;
 
         // Only iterate on pairs involving at least one changed collider instead of
@@ -96,205 +93,190 @@ impl NarrowPhase {
 
         // Begin/end-touch transitions detected during the update; applied by the
         // sorted post-loop pass (see `PairTransition`).
-        #[cfg(not(feature = "parallel"))]
         let mut transitions: Vec<PairTransition> = Vec::new();
-        #[cfg(not(feature = "parallel"))]
-        let process_pair = |edge: &mut crate::data::graph::Edge<ContactPair>, edge_id: u32| {
-            pair_update::process_pair(
-                edge,
-                edge_id,
-                prediction_distance,
-                dt,
-                contact_clustering,
-                contact_recycle_distance,
-                bodies,
-                colliders,
-                impulse_joints,
-                multibody_joints,
-                hooks,
-                query_dispatcher,
-                &awake_body_mask,
-                hints_ptr,
-                soft_ctx,
-                &mut transitions,
-            )
-        };
-        // Takes the hooks as an argument rather than capturing them: under
-        // `unsync-callbacks` the workers are handed a `&()` (a no-op `PhysicsHooks` that is
-        // `Sync`) and only this thread ever passes the real `hooks`. Then the user hooks
-        // are actually applied in another `Sync`-friendly pass.
-        #[cfg(feature = "parallel")]
-        let process_pair = |edge: &mut crate::data::graph::Edge<ContactPair>,
-                            edge_id: u32,
-                            hooks: &dyn PhysicsHooks| {
-            pair_update::process_pair(
-                edge,
-                edge_id,
-                prediction_distance,
-                dt,
-                contact_clustering,
-                contact_recycle_distance,
-                bodies,
-                colliders,
-                impulse_joints,
-                multibody_joints,
-                hooks,
-                query_dispatcher,
-                &awake_body_mask,
-                hints_ptr,
-                soft_ctx,
-                &snd,
-            )
-        };
-
-        // The pairs are accessed through an index array in an order the hardware
-        // prefetcher can't predict; prefetch a few iterations ahead.
         const PREFETCH_AHEAD: usize = 4;
+        let prepare = |pair: &mut ContactPair, id, previous_touching, hooks: &dyn PhysicsHooks| {
+            pair_update::prepare_pair(pair, id, previous_touching, prediction_distance, dt, contact_recycle_distance,
+                bodies, colliders, impulse_joints, multibody_joints, hooks, query_dispatcher,
+                &awake_body_mask, hints_ptr, soft_ctx)
+        };
+        let finish = |pair: &mut ContactPair, id, geometry, hooks: &dyn PhysicsHooks| {
+            pair_update::finish_pair(
+                pair,
+                id,
+                geometry,
+                prediction_distance,
+                dt,
+                contact_clustering,
+                contact_recycle_distance,
+                bodies,
+                colliders,
+                hooks,
+                hints_ptr,
+                soft_ctx,
+            )
+        };
 
+        let record = |dirty: &mut Vec<u32>,
+                      rebuild: &mut bool,
+                      transitions: &mut Vec<PairTransition>,
+                      id,
+                      (outcome, transition)| {
+            transitions.extend(transition);
+            match outcome {
+                OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => dirty.push(id),
+                OUTCOME_FULL_COMPOSITE | OUTCOME_CLEARED_IN_GRAPH => {
+                    dirty.push(id);
+                    *rebuild = true;
+                }
+                _ => {}
+            }
+        };
         #[cfg(not(feature = "parallel"))]
         {
-            let mut process_pair = process_pair;
             let edges = &mut self.contact_graph.graph.edges;
             for (i, id) in update_candidates.iter().enumerate() {
                 if let Some(next_id) = update_candidates.get(i + PREFETCH_AHEAD) {
                     crate::utils::prefetch_read::<2, _>(&edges[*next_id as usize]);
                 }
-                match process_pair(&mut edges[*id as usize], *id) {
-                    OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => {
-                        solver_graph_dirty.push(*id);
-                    }
-                    OUTCOME_FULL_COMPOSITE | OUTCOME_CLEARED_IN_GRAPH => {
-                        solver_graph_dirty.push(*id);
-                        force_full_rebuild = true;
-                    }
-                    _ => {}
-                }
+                let pair = &mut edges[*id as usize].weight;
+                let geometry = prepare(pair, *id, None, hooks);
+                record(
+                    &mut solver_graph_dirty,
+                    &mut force_full_rebuild,
+                    &mut transitions,
+                    *id,
+                    finish(pair, *id, geometry, hooks),
+                );
             }
 
-            // Canonical order, matching what the parallel path's fold + sort produces.
-            // The candidates are gathered per-collider adjacency in the sparse-awake
-            // regime, so pushing in visit order is NOT ascending edge id — and this list
-            // drives `reconcile_pair` (bucket membership, hence solve order) and the
-            // force-event reconciliation, both of which are order-sensitive.
-            solver_graph_dirty.sort_unstable();
         }
-
-        #[cfg(not(feature = "parallel"))]
-        self.apply_pair_transitions(&mut transitions, islands, bodies, colliders, events);
 
         #[cfg(feature = "parallel")]
         {
             let edges_ptr = &crate::utils::SyncPtr(self.contact_graph.graph.edges.as_mut_ptr());
-            // Stats: (dirty edges, force-full-rebuild — see `OUTCOME_FULL_COMPOSITE`).
-            // Broadcast parallel-for: one broadcast wakes all pool threads at once, then they race
-            // a shared cursor for fixed blocks (rayon's split-and-steal ramp-up costs more than the update).
-            let process_block =
-                |stats: &mut (Vec<u32>, bool), chunk: &[u32], hooks: &dyn PhysicsHooks| {
-                    for (i, id) in chunk.iter().enumerate() {
-                        if let Some(next_id) = chunk.get(i + PREFETCH_AHEAD) {
-                            crate::utils::prefetch_read::<2, _>(
-                                edges_ptr.add(*next_id as usize) as *const _
-                            );
-                        }
-                        // SAFETY: `update_candidates` is deduplicated, so each edge is
-                        //         accessed by exactly one iteration.
-                        let edge = unsafe { &mut *edges_ptr.add(*id as usize) };
-                        match process_pair(edge, *id, hooks) {
-                            OUTCOME_RECYCLED_REQUALIFIED | OUTCOME_FULL => {
-                                stats.0.push(*id);
-                            }
-                            OUTCOME_FULL_COMPOSITE | OUTCOME_CLEARED_IN_GRAPH => {
-                                stats.0.push(*id);
-                                stats.1 = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                };
-
-            #[cfg(feature = "unsync-callbacks")]
-            let hooked: Vec<u32> = {
-                let edges = &self.contact_graph.graph.edges;
-                let mut hooked = Vec::new();
-                update_candidates.retain(|id| {
-                    let pair = &edges[*id as usize].weight;
-                    let hooks_of = |h| {
-                        colliders
-                            .get(h)
-                            .map_or(ActiveHooks::empty(), |c| c.active_hooks())
-                    };
-                    if (hooks_of(pair.collider1) | hooks_of(pair.collider2)).is_empty() {
-                        true
-                    } else {
-                        hooked.push(*id);
-                        false
-                    }
-                });
-                hooked
-            };
-
-            #[cfg(not(feature = "unsync-callbacks"))]
-            let worker_hooks = hooks;
+            use rayon::prelude::*;
             #[cfg(feature = "unsync-callbacks")]
             let worker_hooks = &();
-
+            #[cfg(not(feature = "unsync-callbacks"))]
+            let worker_hooks = hooks;
             const BLOCK: usize = 64;
-            #[allow(unused_mut)]
-            let (mut dirty, mut force_full_rebuild) = if update_candidates.len() > BLOCK {
-                let cursor = core::sync::atomic::AtomicUsize::new(0);
-                let candidates = &update_candidates[..];
-                let per_thread = rayon::broadcast(|_| {
-                    let mut stats = (Vec::new(), false);
-                    loop {
-                        let start = cursor.fetch_add(BLOCK, core::sync::atomic::Ordering::Relaxed);
-                        if start >= candidates.len() {
-                            break;
-                        }
-                        let end = (start + BLOCK).min(candidates.len());
-                        process_block(&mut stats, &candidates[start..end], worker_hooks);
+            let work: usize = update_candidates
+                .iter()
+                .map(|&id| {
+                    let pair = &self.contact_graph.graph.edges[id as usize].weight;
+                    if colliders[pair.collider1].shape().shape_type()
+                        == crate::geometry::ShapeType::Custom
+                        || colliders[pair.collider2].shape().shape_type()
+                            == crate::geometry::ShapeType::Custom
+                    {
+                        BLOCK
+                    } else {
+                        1
                     }
-                    stats
-                });
-                per_thread
-                    .into_iter()
-                    .fold((Vec::new(), false), |mut a, mut b| {
-                        a.0.append(&mut b.0);
-                        a.1 |= b.1;
-                        a
-                    })
-            } else {
-                let mut stats = (Vec::new(), false);
-                process_block(&mut stats, &update_candidates, worker_hooks);
-                stats
+                })
+                .sum();
+            let tasks = work.div_ceil(BLOCK).min(rayon::current_num_threads()).max(1);
+            let process_block = |chunk: &[u32]| {
+                let mut dirty = Vec::new();
+                let mut rebuild = false;
+                let mut finished = Vec::new();
+                #[cfg(feature = "unsync-callbacks")]
+                let mut pending = Vec::new();
+                for (i, &id) in chunk.iter().enumerate() {
+                    if let Some(&next) = chunk.get(i + PREFETCH_AHEAD) {
+                        crate::utils::prefetch_read::<2, _>(edges_ptr.add(next as usize) as *const _);
+                    }
+                    // Candidates are deduplicated before partitioning into chunks.
+                    let pair = unsafe { &mut (*edges_ptr.add(id as usize)).weight };
+                    #[cfg(feature = "unsync-callbacks")]
+                    {
+                        let co1 = &colliders[pair.collider1];
+                        let co2 = &colliders[pair.collider2];
+                        let active = co1.active_hooks() | co2.active_hooks();
+                        if active.contains(ActiveHooks::FILTER_CONTACT_PAIRS)
+                            || (active.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS)
+                                && co1.deformable_mesh_ref.is_some() && co2.deformable_mesh_ref.is_some()) {
+                            pending.push((id, None));
+                            continue;
+                        }
+                        if active.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS) {
+                            pending.push((id, Some(prepare(pair, id, None, worker_hooks))));
+                            continue;
+                        }
+                    }
+                    let geometry = prepare(pair, id, None, worker_hooks);
+                    record(
+                        &mut dirty,
+                        &mut rebuild,
+                        &mut finished,
+                        id,
+                        finish(pair, id, geometry, worker_hooks),
+                    );
+                }
+                (
+                    dirty,
+                    rebuild,
+                    finished,
+                    #[cfg(feature = "unsync-callbacks")]
+                    pending,
+                )
             };
-            // The pairs held back above, on this thread: the only place a user hook runs.
+            let (single, blocks) = if tasks == 1 {
+                (Some(process_block(&update_candidates)), Vec::new())
+            } else {
+                let chunks = update_candidates.par_chunks(update_candidates.len().div_ceil(tasks));
+                (None, chunks.map(process_block).collect())
+            };
             #[cfg(feature = "unsync-callbacks")]
-            {
-                let mut stats = (dirty, force_full_rebuild);
-                process_block(&mut stats, &hooked, hooks);
-                (dirty, force_full_rebuild) = stats;
-                update_candidates.extend_from_slice(&hooked);
-            }
-            // The reduce order is scheduler-dependent: sort so the fully-updated
-            // edge list is deterministic.
-            dirty.sort_unstable();
-            self.solver_graph_dirty = dirty;
-            if force_full_rebuild {
-                // A composite pair rebuilt its manifolds: invalidate the graph so
-                // the next maintenance pass rebuilds it from scratch.
-                self.solver_graph_valid = false;
+            let initial_rev = hooks.scene_geometry_revision();
+            for block in single.into_iter().chain(blocks) {
+                solver_graph_dirty.extend(block.0);
+                force_full_rebuild |= block.1;
+                transitions.extend(block.2);
+                // Indexed collection preserves chunk order, including the relative order of
+                // filter and modification callbacks when both occur in the same step.
+                #[cfg(feature = "unsync-callbacks")]
+                for (id, geometry) in block.3 {
+                    let pair = unsafe { &mut (*edges_ptr.add(id as usize)).weight };
+                    use pair_update::PairGeometry::*;
+                    let invalidated = hooks.scene_geometry_revision() != initial_rev && {
+                        let co1 = &colliders[pair.collider1];
+                        let co2 = &colliders[pair.collider2];
+                        let context = crate::pipeline::PairFilterContext {
+                            bodies,
+                            colliders,
+                            rigid_body1: co1.parent.map(|p| p.handle),
+                            rigid_body2: co2.parent.map(|p| p.handle),
+                            collider1: pair.collider1,
+                            collider2: pair.collider2,
+                        };
+                        hooks.pair_geometry_invalidated(initial_rev, &context, prediction_distance)
+                    };
+                    let geometry = match geometry {
+                        None => prepare(pair, id, None, hooks),
+                        Some(prepared) if !invalidated => prepared,
+                        Some(unchanged @ Unchanged(_)) => unchanged,
+                        Some(Updated { had_contact, .. } | Manifolds { had_contact, .. }) => {
+                            // The speculative query may have removed a manifold's graph slot.
+                            // Compare the final result with the touching state before either query.
+                            force_full_rebuild = true;
+                            prepare(pair, id, Some(had_contact), hooks)
+                        }
+                    };
+                    record(
+                        &mut solver_graph_dirty,
+                        &mut force_full_rebuild,
+                        &mut transitions,
+                        id,
+                        finish(pair, id, geometry, hooks),
+                    );
+                }
             }
         }
 
-        #[cfg(feature = "parallel")]
-        {
-            drop(snd);
-            // The channel yields transitions in worker-completion order: collect
-            // them so the apply pass can sort (it mutates persistent island and
-            // coloring state whose layout must not depend on the schedule).
-            let mut transitions: Vec<PairTransition> = rcv.iter().collect();
-            self.apply_pair_transitions(&mut transitions, islands, bodies, colliders, events);
-        }
+        solver_graph_dirty.sort_unstable();
+        self.apply_pair_transitions(&mut transitions, islands, bodies, colliders, events);
 
         // The self contacts, once the transitions woke the bodies a new pair touches (the context
         // is rebuilt: the transitions borrowed the bodies mutably).
@@ -311,15 +293,9 @@ impl NarrowPhase {
 
         self.update_candidates = update_candidates;
         self.awake_body_mask = awake_body_mask;
-        #[cfg(not(feature = "parallel"))]
-        {
-            self.solver_graph_dirty = solver_graph_dirty;
-            if force_full_rebuild {
-                // A composite pair rebuilt its manifolds: invalidate the graph so
-                // the next maintenance pass rebuilds it from scratch (see
-                // `OUTCOME_FULL_COMPOSITE`).
-                self.solver_graph_valid = false;
-            }
+        self.solver_graph_dirty = solver_graph_dirty;
+        if force_full_rebuild {
+            self.solver_graph_valid = false;
         }
     }
 
