@@ -1,0 +1,12 @@
+[package]
+license-file = "../LICENSE.md"
+name = "marten"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jni = "0.21.1"
