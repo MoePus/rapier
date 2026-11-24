@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "bindings/sable/marten",
+    "bindings/sable/sable_rapier",
     "bindings/c/testbed/tools/logo-mesh",
     "bindings/c/rapier-c-macros",
     "bindings/c/rapier2d-ffi",

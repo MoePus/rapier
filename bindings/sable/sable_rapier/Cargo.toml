@@ -1,0 +1,33 @@
+[package]
+license-file = "../LICENSE.md"
+name = "sable_rapier"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+marten = { path = "../marten" }
+rapier3d = { path = "../../../crates/rapier3d", features = ["parallel", "unsync-callbacks"] }
+fern = { version = "0.6.2", features = ["colored"] }
+humantime = "2.1.0"
+jni = "0.21.1"
+log.workspace = true
+dashmap = "7.0.0-rc2"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "sable_rapier"
+path = "src/lib.rs"
+
+[[bench]]
+name = "collision_benchmark"
+harness = false
+
+[dev-dependencies]
+tempfile.workspace = true
+criterion = "0.8.2"
+
+jni = { version = "0.21.1", features = ["invocation"] }
